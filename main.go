@@ -1,0 +1,214 @@
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"time"
+
+	"physics-lab-server/simulator"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	frameHz  = 60
+	dtFrameS = 1.0 / frameHz
+
+	writeWait      = 10 * time.Second
+	pongWait       = 60 * time.Second
+	pingPeriod     = (pongWait * 9) / 10
+	maxMessageSize = 8192
+	inboundQueueSize = 128
+)
+
+var upgrader = websocket.Upgrader{
+	ReadBufferSize:  1024,
+	WriteBufferSize: 1024,
+	CheckOrigin:     func(r *http.Request) bool { return true },
+}
+
+type newSimFunc func() simulator.LabSimulator
+
+type eventDrainer interface {
+	DrainEvents() []any
+}
+
+func main() {
+	mux := http.NewServeMux()
+
+	routes := map[string]newSimFunc{
+		"/ws/thermal":     simulator.NewThermalSimulator,
+		"/ws/pressure":    simulator.NewPressureSimulator,
+		"/ws/field":       simulator.NewFieldSimulator,
+		"/ws/fluctuation": simulator.NewFluctuationSimulator,
+		"/ws/yprbco":      simulator.NewYPrBCOSimulator,
+	}
+	for path, newSim := range routes {
+		mux.HandleFunc(path, wsHandler(newSim))
+	}
+
+	mux.HandleFunc("/ws", wsHandler(simulator.NewYPrBCOSimulator))
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
+	addr := ":" + port
+	log.Printf("labs-server listening on %s", addr)
+	for path := range routes {
+		log.Printf("  ws://localhost:%s%s", port, path)
+	}
+	log.Printf("  ws://localhost:%s/ws (default -> yprbco)", port)
+
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Fatalf("server error: %v", err)
+	}
+}
+
+func wsHandler(newSim newSimFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			log.Printf("upgrade error: %v", err)
+			return
+		}
+		handleConnection(conn, newSim())
+	}
+}
+
+func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
+	defer conn.Close()
+
+	conn.SetReadLimit(maxMessageSize)
+	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+
+	msgCh := make(chan json.RawMessage, inboundQueueSize)
+	readErrCh := make(chan error, 1)
+	go readPump(conn, msgCh, readErrCh)
+
+	ticker := time.NewTicker(time.Second / frameHz)
+	defer ticker.Stop()
+
+	pinger := time.NewTicker(pingPeriod)
+	defer pinger.Stop()
+
+	for {
+		select {
+		case raw := <-msgCh:
+			dispatchMessage(sim, raw)
+			drainInbound(sim, msgCh)
+
+			if err := flushEvents(conn, sim); err != nil {
+				return
+			}
+
+		case <-ticker.C:
+			frame, send := sim.Tick(dtFrameS)
+			if send {
+				if err := writeJSON(conn, frame); err != nil {
+					return
+				}
+			}
+			if err := flushEvents(conn, sim); err != nil {
+				return
+			}
+
+		case <-pinger.C:
+			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+
+		case err := <-readErrCh:
+			if websocket.IsUnexpectedCloseError(err,
+				websocket.CloseGoingAway,
+				websocket.CloseNormalClosure,
+				websocket.CloseNoStatusReceived,
+			) {
+				log.Printf("ws read error: %v", err)
+			}
+			return
+		}
+	}
+}
+
+func drainInbound(sim simulator.LabSimulator, msgCh <-chan json.RawMessage) {
+	for {
+		select {
+		case raw := <-msgCh:
+			dispatchMessage(sim, raw)
+		default:
+			return
+		}
+	}
+}
+
+func flushEvents(conn *websocket.Conn, sim simulator.LabSimulator) error {
+	drainer, ok := sim.(eventDrainer)
+	if !ok {
+		return nil
+	}
+	for _, evt := range drainer.DrainEvents() {
+		if err := writeJSON(conn, evt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeJSON(conn *websocket.Conn, v any) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+	return conn.WriteJSON(v)
+}
+
+func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) {
+	var head struct {
+		Type   string `json:"type"`
+		Action string `json:"action"`
+		Event  string `json:"event"`
+		Cmd    string `json:"cmd"`
+	}
+	if err := json.Unmarshal(raw, &head); err != nil {
+		log.Printf("dropping malformed inbound message: %v", err)
+		return
+	}
+
+	msgType := head.Type
+	for _, alt := range []string{head.Action, head.Event, head.Cmd} {
+		if msgType != "" {
+			break
+		}
+		msgType = alt
+	}
+	if msgType == "" {
+		return
+	}
+
+	sim.HandleMessage(msgType, raw)
+}
+
+func readPump(conn *websocket.Conn, msgCh chan<- json.RawMessage, errCh chan<- error) {
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		select {
+		case msgCh <- data:
+		default:
+			log.Printf("inbound command queue full; dropping message")
+		}
+	}
+}
