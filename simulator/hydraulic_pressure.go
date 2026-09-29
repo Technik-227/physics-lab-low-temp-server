@@ -1,7 +1,3 @@
-// Package simulator implements the c-axis transport physics for
-// Y(1-x)Pr(x)Ba2Cu3O7-d single crystals: the resistive superconducting
-// transition, the pseudogap-corrected thermal-activation law, and Mott 3D
-// variable-range hopping for the heavily-doped, localized samples.
 package simulator
 
 import (
@@ -12,15 +8,13 @@ import (
 )
 
 const (
-	kBeVPerK          = 8.617e-5 // Boltzmann constant, eV/K
-	mottRho0Prefactor = 0.015    // mOhm*cm * K^-0.5, shared by all VRH samples
-	noiseFraction     = 0.005    // +/- 0.5% simulated measurement noise
+	kBeVPerK          = 8.617e-5
+	mottRho0Prefactor = 0.015
+	noiseFraction     = 0.005
 	tickHz            = 60
 	sampleMinK        = 4.2
 	sampleMaxK        = 300.0
 )
-
-// ── Regimes ────────────────────────────────────────────────────────────
 
 type Regime string
 
@@ -31,21 +25,12 @@ const (
 	RegimePseudogap  Regime = "PSEUDOGAP"
 )
 
-// ── Phases (mirrors frontend constants.js PHASE) ─────────────────────────
-
 const (
 	PhaseIdle     = "IDLE"
 	PhaseManual   = "MANUAL"
 	PhaseSweeping = "SWEEPING"
 )
 
-// ── Sample table ──────────────────────────────────────────────────────────
-
-// Sample holds the fixed physical parameters for one Y(1-x)Pr(x)Ba2Cu3O7-d
-// crystal. TcK decreases with x, reaching full suppression at x=0.50.
-// AlphaStar/DeltaStarEV parameterize the pseudogap-corrected activation law;
-// HasVRH samples (x >= 0.34) additionally show Mott 3D VRH localization
-// below TCrossK, with T0K solved so the two curves meet continuously there.
 type Sample struct {
 	ID          int
 	X           float64
@@ -80,9 +65,6 @@ func buildSamples() []Sample {
 	return samples
 }
 
-// ── Physics ───────────────────────────────────────────────────────────────
-
-// pseudogapRhoMOhmCm: rho_c(T) = alphaStar * T * exp(deltaStarEV / (kB*T))
 func pseudogapRhoMOhmCm(tK, alphaStar, deltaStarEV float64) float64 {
 	if tK <= 0 {
 		return math.Inf(1)
@@ -90,7 +72,6 @@ func pseudogapRhoMOhmCm(tK, alphaStar, deltaStarEV float64) float64 {
 	return alphaStar * tK * math.Exp(deltaStarEV/(kBeVPerK*tK))
 }
 
-// mottRhoMOhmCm: rho(T) = rho0 * T^0.5 * exp[(T0/T)^0.25]  (Mott 3D VRH)
 func mottRhoMOhmCm(tK, rho0Mott, t0K float64) float64 {
 	if tK <= 0 {
 		return math.Inf(1)
@@ -98,19 +79,16 @@ func mottRhoMOhmCm(tK, rho0Mott, t0K float64) float64 {
 	return rho0Mott * math.Sqrt(tK) * math.Exp(math.Pow(t0K/tK, 0.25))
 }
 
-// solveMottT0K picks T0 so the VRH curve meets the pseudogap curve exactly
-// at the crossover temperature (continuous rho_c(T)).
 func solveMottT0K(tCrossK, alphaStar, deltaStarEV, rho0Mott float64) float64 {
 	rhoAtCross := pseudogapRhoMOhmCm(tCrossK, alphaStar, deltaStarEV)
 	ratio := rhoAtCross / (rho0Mott * math.Sqrt(tCrossK))
 	l := math.Log(ratio)
 	if l < 0.05 {
-		l = 0.05 // guard against a non-physical (<=0) logarithm
+		l = 0.05
 	}
 	return tCrossK * math.Pow(l, 4)
 }
 
-// transitionWidthK: the resistive transition broadens with Pr disorder.
 func transitionWidthK(x float64) float64 {
 	return 0.5 + 4.0*x
 }
@@ -129,18 +107,10 @@ func regimeAt(s Sample, t float64) Regime {
 	return RegimePseudogap
 }
 
-// computeRhoC returns (rho_c in mOhm*cm, regime, isSuperconducting) for a
-// sample at temperature t, unifying the SC transition, VRH localization, and
-// pseudogap-activated regimes into one continuous curve.
 func computeRhoC(s Sample, t float64) (float64, Regime, bool) {
 	return computeRhoCWithExtraWidth(s, t, 0)
 }
 
-// computeRhoCWithExtraWidth is computeRhoC generalized with an additive
-// transition-broadening term (in K), so other labs can model physical
-// effects that widen the resistive transition without duplicating the
-// SC/transition/normal-state branching (e.g. vortex-fluctuation
-// broadening in an applied magnetic field).
 func computeRhoCWithExtraWidth(s Sample, t float64, extraWidthK float64) (float64, Regime, bool) {
 	if s.TcK > 0 {
 		width := transitionWidthK(s.X) + math.Max(0, extraWidthK)
@@ -157,8 +127,6 @@ func computeRhoCWithExtraWidth(s Sample, t float64, extraWidthK float64) (float6
 	return normalStateRho(s, t), regimeAt(s, t), false
 }
 
-// ── Commands (wire format from the frontend) ─────────────────────────────
-
 type Command struct {
 	Type        string  `json:"type"`
 	SampleIndex int     `json:"sampleIndex"`
@@ -174,8 +142,6 @@ const (
 	CmdStartSweep     = "CMD_START_SWEEP"
 	CmdStop           = "CMD_STOP"
 )
-
-// ── Telemetry frame (wire format to the frontend) ────────────────────────
 
 type Frame struct {
 	Phase              string   `json:"phase"`
@@ -197,8 +163,6 @@ type Frame struct {
 	NanovoltmeterUV    float64  `json:"nanovoltmeterUV"`
 	HeaterPercent      float64  `json:"heaterPercent"`
 }
-
-// ── Simulator: one instance drives one connected client at 60 Hz ─────────
 
 type Simulator struct {
 	samples       []Sample
@@ -246,7 +210,6 @@ func clamp(v, lo, hi float64) float64 {
 	return v
 }
 
-// HandleCommand mutates simulator state in response to a frontend command.
 func (sim *Simulator) HandleCommand(cmd Command) {
 	switch NormalizeCmdType(cmd.Type) {
 	case NormalizeCmdType(CmdSelectSample):
@@ -274,37 +237,24 @@ func (sim *Simulator) HandleCommand(cmd Command) {
 	}
 }
 
-// HandleMessage adapts the generic LabSimulator wire contract to
-// HandleCommand: it pulls the command payload out of whichever schema the
-// client used (see ExtractPayload) and decodes it into a Command, using
-// msgType (the envelope's top-level "type") as the authoritative command
-// type even when the nested payload doesn't repeat it.
 func (sim *Simulator) HandleMessage(msgType string, raw json.RawMessage) {
 	var cmd Command
 	payload := ExtractPayload(raw)
 	if len(payload) > 0 {
-		_ = json.Unmarshal(payload, &cmd) // malformed payload -> zero-value fields, safely ignored below
+		_ = json.Unmarshal(payload, &cmd)
 	}
 	cmd.Type = msgType
 	sim.HandleCommand(cmd)
 }
 
-// Tick satisfies LabSimulator by wrapping the sample-physics tick below.
-// YPrBCO frames are sent flat (no envelope) every server frame, matching
-// the frontend hook's `if (frame.phase) applyServerFrame(frame)` check.
 func (sim *Simulator) Tick(dt float64) (any, bool) {
 	return sim.tickFrame(dt), true
 }
 
-// NewYPrBCOSimulator constructs a fresh, isolated YPrBCO transport lab
-// engine for a single connection.
 func NewYPrBCOSimulator() LabSimulator {
 	return NewSimulator()
 }
 
-// tickFrame advances the sweep (if active) by dt seconds and computes the
-// next telemetry frame at the sample's current temperature, at simulated
-// 60 Hz.
 func (sim *Simulator) tickFrame(dt float64) Frame {
 	if sim.phase == PhaseSweeping {
 		ratePerSec := sim.sweepRateKmin / 60.0
@@ -351,10 +301,8 @@ func (sim *Simulator) tickFrame(dt float64) Frame {
 	}
 
 	biasCurrentMA := 1.0
-	// Representative c-axis geometry for the nanovoltmeter readout:
-	// V = I * R, R = rho_c * thickness / area.
-	const thicknessCm = 0.002 // ~20 micron effective c-axis path length
-	const areaCm2 = 0.01      // ~1 mm x 1 mm contact area
+	const thicknessCm = 0.002
+	const areaCm2 = 0.01
 	rOhm := (rhoNoisy / 1000.0) * thicknessCm / areaCm2
 	nanovoltUV := rOhm * (biasCurrentMA / 1000.0) * 1e6
 

@@ -7,15 +7,6 @@ import (
 	"time"
 )
 
-// Fluctuation Lab measures the Aslamasov-Larkin paraconductivity: excess
-// conductivity from short-lived superconducting fluctuations that appears
-// just above Tc, before thermal activation takes over deeper into the
-// normal state. It reuses the same Sample table and normal-state physics
-// as the YPrBCO lab (buildSamples, computeRhoC) so both labs describe a
-// consistent underlying material.
-//
-// Command type strings are assumed to be SELECT_SAMPLE, SET_TEMPERATURE,
-// START_SWEEP, STOP (optionally "CMD_"-prefixed).
 const (
 	fluctCmdSelectSample = "SELECT_SAMPLE"
 	fluctCmdSetTemp      = "SET_TEMPERATURE"
@@ -23,27 +14,14 @@ const (
 	fluctCmdStop         = "STOP"
 )
 
-// RegimeFluctuation marks the temperature window just above Tc where
-// Aslamasov-Larkin fluctuations measurably enhance conductivity, before
-// the sample settles into ordinary VRH/pseudogap normal-state behavior.
 const RegimeFluctuation Regime = "FLUCTUATION"
 
 const (
-	// flAmplitudeMOhmCmInv is the AL paraconductivity amplitude, in
-	// (mOhm*cm)^-1; tuned to be a visible but not dominant correction
-	// near Tc for the resistivity scale used throughout this package.
 	flAmplitudeMOhmCmInv = 0.015
-
-	// flWindowMultiplier bounds how far above Tc+width the fluctuation
-	// correction is evaluated; it decays as 1/epsilon regardless, but
-	// this avoids computing it deep in the normal state where it is
-	// negligible anyway.
-	flWindowMultiplier = 1.5
-
-	fluctNoiseFraction = 0.005
+	flWindowMultiplier   = 1.5
+	fluctNoiseFraction   = 0.005
 )
 
-// FluctuationFrame is the flat telemetry frame for /ws/fluctuation.
 type FluctuationFrame struct {
 	Phase                          string  `json:"phase"`
 	TimeS                          float64 `json:"timeS"`
@@ -60,15 +38,13 @@ type FluctuationFrame struct {
 
 type fluctuationCommand struct {
 	SampleIndex int     `json:"sampleIndex"`
-	SampleID    int     `json:"sampleId"` // the frontend hook's selectSample(sampleId) param name
+	SampleID    int     `json:"sampleId"`
 	TargetTK    float64 `json:"targetTK"`
 	FromK       float64 `json:"fromK"`
 	ToK         float64 `json:"toK"`
 	RateKmin    float64 `json:"rateKmin"`
 }
 
-// FluctuationSimulator is the per-connection engine backing
-// /ws/fluctuation.
 type FluctuationSimulator struct {
 	samples       []Sample
 	sampleIndex   int
@@ -83,8 +59,6 @@ type FluctuationSimulator struct {
 	rng *rand.Rand
 }
 
-// NewFluctuationSimulator constructs a fresh, isolated Fluctuation Lab
-// engine for a single connection.
 func NewFluctuationSimulator() LabSimulator {
 	return &FluctuationSimulator{
 		samples:       buildSamples(),
@@ -108,7 +82,6 @@ func (sim *FluctuationSimulator) currentSample() Sample {
 	return sim.samples[0]
 }
 
-// HandleMessage implements LabSimulator.
 func (sim *FluctuationSimulator) HandleMessage(msgType string, raw json.RawMessage) {
 	var cmd fluctuationCommand
 	payload := ExtractPayload(raw)
@@ -146,11 +119,6 @@ func (sim *FluctuationSimulator) HandleMessage(msgType string, raw json.RawMessa
 	}
 }
 
-// fluctuationConductivityInvMOhmCm returns the Aslamasov-Larkin excess
-// conductivity (in (mOhm*cm)^-1) at temperature t above critical
-// temperature tc, using a reduced-temperature epsilon = (T-Tc)/Tc form
-// that grows as T -> Tc+ and decays quickly away from it. epsilon is
-// floored to keep the result finite arbitrarily close to Tc.
 func fluctuationConductivityInvMOhmCm(t, tc float64) float64 {
 	if tc <= 0 || t <= tc {
 		return 0
@@ -163,7 +131,6 @@ func fluctuationConductivityInvMOhmCm(t, tc float64) float64 {
 	return flAmplitudeMOhmCmInv / epsilon
 }
 
-// Tick implements LabSimulator.
 func (sim *FluctuationSimulator) Tick(dt float64) (any, bool) {
 	if sim.phase == PhaseSweeping {
 		ratePerSec := sim.sweepRateKmin / 60.0

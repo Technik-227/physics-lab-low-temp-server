@@ -7,37 +7,22 @@ import (
 	"time"
 )
 
-// Pressure Lab models hydrostatic-pressure tuning of the superconducting
-// transition: applying pressure to a cuprate sample shifts Tc roughly
-// linearly over the lab's accessible range, and the same pseudogap
-// activation law and SC/transition/normal-state logic from
-// hydraulic_pressure.go (computeRhoC) governs rho_c(T) at any fixed
-// pressure. Frames are sent flat (no envelope), matching the frontend
-// hook's `if (frame.phase) applyServerFrame(frame)` check.
-//
-// Command type strings are assumed to be SET_PRESSURE, SET_TEMPERATURE,
-// START_SWEEP, STOP (optionally "CMD_"-prefixed; see NormalizeCmdType).
 const (
 	pressureCmdSetPressure  = "SET_PRESSURE"
 	pressureCmdSetTemp      = "SET_TEMPERATURE"
 	pressureCmdStartSweep   = "START_SWEEP"
 	pressureCmdStop         = "STOP"
-	pressureCmdSelectSample = "SELECT_SAMPLE" // accepted defensively; hook may not expose this
+	pressureCmdSelectSample = "SELECT_SAMPLE"
 )
 
 const (
-	pressureMinKbar = 0.0
-	pressureMaxKbar = 25.0
-
-	// Representative pressure derivative of Tc for an underdoped cuprate,
-	// K per kbar (order of magnitude reported for underdoped YBCO-family
-	// crystals under hydrostatic pressure).
+	pressureMinKbar  = 0.0
+	pressureMaxKbar  = 25.0
 	pressureDTcDKbar = 0.55
 
 	pressureNoiseFraction = 0.005
 )
 
-// PressureFrame is the flat telemetry frame for /ws/pressure.
 type PressureFrame struct {
 	Phase              string  `json:"phase"`
 	TimeS              float64 `json:"timeS"`
@@ -59,9 +44,8 @@ type pressureCommand struct {
 	SampleIndex  int     `json:"sampleIndex"`
 }
 
-// PressureSimulator is the per-connection engine backing /ws/pressure.
 type PressureSimulator struct {
-	baseSample Sample // ambient-pressure (P=0) reference parameters
+	baseSample Sample
 
 	phase         string
 	timeS         float64
@@ -75,8 +59,6 @@ type PressureSimulator struct {
 	rng *rand.Rand
 }
 
-// NewPressureSimulator constructs a fresh, isolated Pressure Lab engine
-// for a single connection.
 func NewPressureSimulator() LabSimulator {
 	return &PressureSimulator{
 		baseSample: Sample{
@@ -99,7 +81,6 @@ func (sim *PressureSimulator) sampleAtPressure() Sample {
 	return s
 }
 
-// HandleMessage implements LabSimulator.
 func (sim *PressureSimulator) HandleMessage(msgType string, raw json.RawMessage) {
 	var cmd pressureCommand
 	payload := ExtractPayload(raw)
@@ -131,12 +112,10 @@ func (sim *PressureSimulator) HandleMessage(msgType string, raw json.RawMessage)
 		sim.targetTempK = sim.temperatureK
 
 	case pressureCmdSelectSample:
-		// No alternate samples are exposed by this lab today; accepted
-		// defensively so an unexpected command never crashes the engine.
+
 	}
 }
 
-// Tick implements LabSimulator.
 func (sim *PressureSimulator) Tick(dt float64) (any, bool) {
 	if sim.phase == PhaseSweeping {
 		ratePerSec := sim.sweepRateKmin / 60.0

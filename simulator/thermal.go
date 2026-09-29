@@ -132,8 +132,6 @@ type ThermalFrame struct {
 	SweepSetpntK  float64 `json:"sweepSetpointK"`
 }
 
-// ThermalPoint mirrors exactly what the Zustand dataset rows expect, so
-// addRecordedPoint() can push it straight into the results table.
 type ThermalPoint struct {
 	ID           int     `json:"id"`
 	TemperatureK float64 `json:"temperatureK"`
@@ -145,23 +143,16 @@ type ThermalPoint struct {
 	State        string  `json:"state"`
 }
 
-// thermalCommand accepts every spelling the client has ever used for a
-// field. Pointers matter: a nil pointer means "the client did not send
-// this key", which is what lets a partial command (e.g. a heater toggle
-// with no power value) update one field without zeroing its neighbours.
 type thermalCommand struct {
-	// SET_BASE_TEMP
 	TemperatureK       *float64 `json:"temperatureK"`
 	TargetTemperatureK *float64 `json:"targetTemperatureK"`
 	BaseTempK          *float64 `json:"baseTemperatureK"`
 
-	// Generic single-channel shape: {on, powerMW} / {currentA}
 	On       *bool    `json:"on"`
 	Enabled  *bool    `json:"enabled"`
 	PowerMW  *float64 `json:"powerMW"`
 	CurrentA *float64 `json:"currentA"`
 
-	// Explicit per-channel shape (used by START_SWEEP / SYNC_STATE)
 	GradientHeaterOn      *bool    `json:"gradientHeaterOn"`
 	GradientPowerMW       *float64 `json:"gradientPowerMW"`
 	GradientHeaterPowerMW *float64 `json:"gradientHeaterPowerMW"`
@@ -172,7 +163,6 @@ type thermalCommand struct {
 
 	SolenoidCurrentA *float64 `json:"solenoidCurrentA"`
 
-	// START_SWEEP
 	FromK  *float64 `json:"fromK"`
 	StartK *float64 `json:"startK"`
 	ToK    *float64 `json:"toK"`
@@ -199,20 +189,12 @@ func firstBool(vals ...*bool) *bool {
 	return nil
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// Simulator
-// ─────────────────────────────────────────────────────────────────────
-
 type ThermalSimulator struct {
 	phase     string
 	prevPhase string
 	timeS     float64
 
-	temperatureK float64
-
-	// baseTemperatureSetK is the operator's manual set point. The sweep
-	// drives sweepSetpointK instead, so starting (or stopping) a sweep
-	// never destroys what the operator dialled in.
+	temperatureK        float64
 	baseTemperatureSetK float64
 	sweepSetpointK      float64
 
@@ -234,9 +216,6 @@ type ThermalSimulator struct {
 	nextPointID int
 	tickCount   uint64
 
-	// events is the out-of-band queue drained by the connection writer
-	// (see DrainEvents). Recorded points and lifecycle notifications go
-	// here so they are never swallowed by telemetry throttling.
 	events []any
 
 	rng *rand.Rand
@@ -250,8 +229,6 @@ func NewThermalSimulator() LabSimulator {
 		baseTemperatureSetK: defaultSweepFromK,
 		sweepSetpointK:      defaultSweepFromK,
 
-		// Matches the store's RESET_TELEMETRY defaults so the first frame
-		// a fresh client receives agrees with what its sliders show.
 		gradientHeaterPowerMW: 4,
 
 		sweepFromK:     defaultSweepFromK,
@@ -264,9 +241,6 @@ func NewThermalSimulator() LabSimulator {
 	}
 }
 
-// DrainEvents hands the connection writer any queued non-telemetry
-// messages. main.go type-asserts for this, so simulators that don't
-// implement it are unaffected.
 func (sim *ThermalSimulator) DrainEvents() []any {
 	if len(sim.events) == 0 {
 		return nil
@@ -280,8 +254,6 @@ func (sim *ThermalSimulator) emit(evtType string, data any) {
 	sim.events = append(sim.events, StateEnvelope{Type: evtType, Data: data})
 }
 
-// activeSetpointK is the cold-finger set point actually in force right
-// now: the sweep ramp while sweeping, the manual dial otherwise.
 func (sim *ThermalSimulator) activeSetpointK() float64 {
 	if sim.phase == PhaseSweeping {
 		return sim.sweepSetpointK
@@ -289,10 +261,6 @@ func (sim *ThermalSimulator) activeSetpointK() float64 {
 	return sim.baseTemperatureSetK
 }
 
-// effectiveTargetK folds every live actuator into one target. It is
-// deliberately mode-agnostic: heater and solenoid contributions apply
-// identically during manual operation and during a sweep, so moving a
-// slider mid-sweep is visible on the very next tick.
 func (sim *ThermalSimulator) effectiveTargetK() float64 {
 	target := sim.activeSetpointK()
 	if sim.gradientHeaterOn {
@@ -305,17 +273,12 @@ func (sim *ThermalSimulator) effectiveTargetK() float64 {
 	return clamp(target, thermalMinK, thermalMaxK)
 }
 
-// markManual promotes IDLE to MANUAL on any operator input. A sweep in
-// progress is never interrupted by a parameter change.
 func (sim *ThermalSimulator) markManual() {
 	if sim.phase != PhaseSweeping {
 		sim.phase = PhaseManual
 	}
 }
 
-// applyActuators applies whichever actuator fields are present in cmd
-// and leaves the rest untouched. Shared by SET_*, START_SWEEP and
-// SYNC_STATE so all three routes agree on clamping and aliasing.
 func (sim *ThermalSimulator) applyActuators(cmd thermalCommand) {
 	if v := firstBool(cmd.GradientHeaterOn); v != nil {
 		sim.gradientHeaterOn = *v
@@ -340,8 +303,6 @@ func (sim *ThermalSimulator) applyActuators(cmd thermalCommand) {
 func (sim *ThermalSimulator) HandleMessage(msgType string, raw json.RawMessage) {
 	var cmd thermalCommand
 	if payload := ExtractPayload(raw); len(payload) > 0 {
-		// A malformed payload must not wedge the connection: the command
-		// is simply ignored and the tick loop keeps running.
 		if err := json.Unmarshal(payload, &cmd); err != nil {
 			return
 		}
@@ -384,8 +345,6 @@ func (sim *ThermalSimulator) HandleMessage(msgType string, raw json.RawMessage) 
 		sim.markManual()
 
 	case thermalCmdSyncState:
-		// Full-state resync after a reconnect. Everything the client
-		// sends wins; anything it omits is preserved.
 		sim.applyActuators(cmd)
 		sim.markManual()
 
@@ -403,11 +362,6 @@ func (sim *ThermalSimulator) HandleMessage(msgType string, raw json.RawMessage) 
 	}
 }
 
-// startSweep takes the full run configuration from the payload. Actuator
-// settings are applied first so the sweep runs *with* the operator's
-// heater and field configuration rather than discarding it, and any
-// sweep field the client omits falls back to the current value rather
-// than to a hard-coded default.
 func (sim *ThermalSimulator) startSweep(cmd thermalCommand) {
 	sim.applyActuators(cmd)
 
@@ -443,8 +397,6 @@ func (sim *ThermalSimulator) startSweep(cmd thermalCommand) {
 
 func (sim *ThermalSimulator) stopSweep() {
 	if sim.phase == PhaseSweeping {
-		// Hold wherever the ramp got to, so stopping is a pause rather
-		// than an unannounced jump back to the old manual set point.
 		sim.baseTemperatureSetK = clamp(sim.sweepSetpointK, thermalMinK, thermalMaxK)
 	}
 	sim.sweepDwellElapsedS = 0
@@ -471,10 +423,6 @@ func (sim *ThermalSimulator) resetAll() {
 	sim.nextPointID = 1
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// Tick
-// ─────────────────────────────────────────────────────────────────────
-
 func (sim *ThermalSimulator) Tick(dt float64) (any, bool) {
 	sim.tickCount++
 	sim.timeS += dt
@@ -482,10 +430,6 @@ func (sim *ThermalSimulator) Tick(dt float64) (any, bool) {
 	recordPending := false
 	sweepFinished := false
 
-	// 1. Sweep scheduler. Dwell at each set point, record a data point at
-	//    the end of the dwell, then step. The step is evaluated against
-	//    the end point *before* it is committed, so the ramp always lands
-	//    exactly on sweepToK and never overshoots it.
 	if sim.phase == PhaseSweeping {
 		sim.sweepDwellElapsedS += dt
 		if sim.sweepDwellElapsedS >= sim.sweepDwellS {
@@ -504,18 +448,13 @@ func (sim *ThermalSimulator) Tick(dt float64) (any, bool) {
 		}
 	}
 
-	// 2. Thermal relaxation toward the combined actuator target. Exact
-	//    exponential step, so behaviour is stable regardless of dt.
 	targetK := sim.effectiveTargetK()
 	alpha := 1 - math.Exp(-dt/thermalTauS)
 	sim.temperatureK += (targetK - sim.temperatureK) * alpha
 	sim.temperatureK = clamp(sim.temperatureK, thermalMinK, thermalMaxK)
 
-	// 3. Instrument model.
 	m := sim.measure()
 
-	// 4. A point recorded at the end of a dwell reflects the state that
-	//    was just measured, not the next set point.
 	if recordPending {
 		sim.queuePoint(m)
 	}
@@ -541,8 +480,6 @@ func (sim *ThermalSimulator) Tick(dt float64) (any, bool) {
 		sim.prevPhase = sim.phase
 	}
 
-	// 5. Telemetry throttling: 20 Hz steady state, but never delay a
-	//    frame that carries a phase transition or accompanies a point.
 	send := phaseChanged || recordPending || sweepFinished ||
 		sim.tickCount%telemetryTickDivisor == 0
 
@@ -654,10 +591,8 @@ func (sim *ThermalSimulator) buildFrame(m thermalMeasurement) ThermalFrame {
 		TimeS:               sim.timeS,
 		TemperatureK:        m.readingK,
 		BaseTemperatureSetK: sim.baseTemperatureSetK,
-		// TargetTemperatureK is what the operator's "target" readout and
-		// the cryostat slider bind to: the set point actually in force.
-		TargetTemperatureK: sim.activeSetpointK(),
-		EffectiveTargetK:   sim.effectiveTargetK(),
+		TargetTemperatureK:  sim.activeSetpointK(),
+		EffectiveTargetK:    sim.effectiveTargetK(),
 
 		FieldOe:           m.fieldOe,
 		CriticalFieldOe:   m.critFieldOe,

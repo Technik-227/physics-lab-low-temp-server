@@ -7,16 +7,6 @@ import (
 	"time"
 )
 
-// Field/Angle Lab models the angular magnetoresistance of an anisotropic
-// cuprate: because these materials are quasi-2D, only the field component
-// along the crystalline c-axis effectively suppresses and broadens the
-// superconducting transition, so rotating the sample from field-parallel
-// to field-perpendicular at fixed |H| sweeps Tc back up toward its
-// zero-field value. This is the standard scaled-effective-field
-// approximation for anisotropic type-II superconductors.
-//
-// Command type strings are assumed to be SET_FIELD, SET_ANGLE,
-// SET_TEMPERATURE, START_SWEEP, STOP (optionally "CMD_"-prefixed).
 const (
 	fieldCmdSetField   = "SET_FIELD"
 	fieldCmdSetAngle   = "SET_ANGLE"
@@ -27,17 +17,14 @@ const (
 
 const (
 	fieldMinOe = 0.0
-	fieldMaxOe = 90000.0 // 9 T
+	fieldMaxOe = 90000.0
 
-	// Representative suppression/broadening coefficients for the
-	// effective (c-axis-projected) field, in K per kOe.
 	fieldDTcDKOe     = 0.35
 	fieldWidthPerKOe = 0.4
 
 	fieldNoiseFraction = 0.005
 )
 
-// FieldFrame is the flat telemetry frame for /ws/field.
 type FieldFrame struct {
 	Phase              string  `json:"phase"`
 	TimeS              float64 `json:"timeS"`
@@ -60,9 +47,8 @@ type fieldCommand struct {
 	RateKmin float64 `json:"rateKmin"`
 }
 
-// FieldSimulator is the per-connection engine backing /ws/field.
 type FieldSimulator struct {
-	baseSample Sample // zero-field reference parameters
+	baseSample Sample
 
 	phase         string
 	timeS         float64
@@ -77,8 +63,6 @@ type FieldSimulator struct {
 	rng *rand.Rand
 }
 
-// NewFieldSimulator constructs a fresh, isolated Field/Angle Lab engine
-// for a single connection.
 func NewFieldSimulator() LabSimulator {
 	return &FieldSimulator{
 		baseSample: Sample{
@@ -95,9 +79,6 @@ func NewFieldSimulator() LabSimulator {
 	}
 }
 
-// effectiveFieldKOe projects the applied field onto the c-axis: 0 deg is
-// defined as field parallel to c-axis (maximum suppression), 90 deg as
-// field in the ab-plane (negligible suppression).
 func (sim *FieldSimulator) effectiveFieldKOe() float64 {
 	rad := sim.angleDeg * math.Pi / 180.0
 	return (sim.fieldOe / 1000.0) * math.Abs(math.Cos(rad))
@@ -111,7 +92,6 @@ func (sim *FieldSimulator) sampleAtField() (Sample, float64) {
 	return s, extraWidth
 }
 
-// HandleMessage implements LabSimulator.
 func (sim *FieldSimulator) HandleMessage(msgType string, raw json.RawMessage) {
 	var cmd fieldCommand
 	payload := ExtractPayload(raw)
@@ -148,7 +128,6 @@ func (sim *FieldSimulator) HandleMessage(msgType string, raw json.RawMessage) {
 	}
 }
 
-// Tick implements LabSimulator.
 func (sim *FieldSimulator) Tick(dt float64) (any, bool) {
 	if sim.phase == PhaseSweeping {
 		ratePerSec := sim.sweepRateKmin / 60.0
