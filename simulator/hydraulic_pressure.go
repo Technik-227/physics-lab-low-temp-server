@@ -200,16 +200,6 @@ func (sim *Simulator) currentSample() Sample {
 	return sim.samples[0]
 }
 
-func clamp(v, lo, hi float64) float64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
 func (sim *Simulator) HandleCommand(cmd Command) {
 	switch NormalizeCmdType(cmd.Type) {
 	case NormalizeCmdType(CmdSelectSample):

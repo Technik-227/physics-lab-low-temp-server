@@ -1,53 +1,55 @@
 package simulator
 
 import (
-	"bytes"
-	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
-type LabSimulator interface {
-	HandleMessage(msgType string, raw json.RawMessage)
-	Tick(dt float64) (frame any, send bool)
-}
-
-type commandEnvelope struct {
-	Data    json.RawMessage `json:"data"`
-	Payload json.RawMessage `json:"payload"`
-}
-
-func ExtractPayload(raw json.RawMessage) json.RawMessage {
-	var env commandEnvelope
-	_ = json.Unmarshal(raw, &env)
-
-	if isPresentJSON(env.Data) {
-		return env.Data
+func extractChannel(payload, key string) (string, bool) {
+	prefix := key + ":"
+	for _, line := range strings.Split(payload, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, prefix) {
+			return strings.TrimPrefix(line, prefix), true
+		}
 	}
-	if isPresentJSON(env.Payload) {
-		return env.Payload
+	return "", false
+}
+
+func ParseXPayload(payload string) ([]float64, error) {
+	body, ok := extractChannel(payload, "x")
+	if !ok {
+		return nil, fmt.Errorf("invalid payload prefix (want \"x:\")")
 	}
-	return raw
+	raw := strings.Split(body, "#")
+	if len(raw) != curvePointCount {
+		return nil, fmt.Errorf("expected %d values, got %d", curvePointCount, len(raw))
+	}
+	xVals := make([]float64, len(raw))
+	for i, s := range raw {
+		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		if err != nil {
+			return nil, fmt.Errorf("value %d: %w", i+1, err)
+		}
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < curveMinK || v > curveMaxK {
+			return nil, fmt.Errorf("value %d out of range [%g, %g] K: %g", i+1, curveMinK, curveMaxK, v)
+		}
+		xVals[i] = v
+	}
+	return xVals, nil
 }
 
-func isPresentJSON(m json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(m)
-	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+func FormatYPayload(yVals []float64) string {
+	var b strings.Builder
+	b.Grow(2 + len(yVals)*12)
+	b.WriteString("y:")
+	for i, v := range yVals {
+		if i > 0 {
+			b.WriteByte('#')
+		}
+		b.WriteString(formatBufferValue(v))
+	}
+	return b.String()
 }
-
-func NormalizeCmdType(msgType string) string {
-	upper := strings.ToUpper(strings.TrimSpace(msgType))
-	return strings.TrimPrefix(upper, "CMD_")
-}
-
-type StateEnvelope struct {
-	Type string `json:"type"`
-	Data any    `json:"data"`
-}
-
-const (
-	EvtState         = "STATE"
-	EvtData          = "DATA"
-	EvtPointRecorded = "POINT_RECORDED"
-	EvtSweepComplete = "SWEEP_COMPLETE"
-	EvtPhaseChange   = "PHASE_CHANGE"
-)

@@ -8,70 +8,70 @@ import (
 )
 
 const (
-	pressureCmdSetPressure  = "SET_PRESSURE"
-	pressureCmdSetTemp      = "SET_TEMPERATURE"
-	pressureCmdStartSweep   = "START_SWEEP"
-	pressureCmdStop         = "STOP"
-	pressureCmdSelectSample = "SELECT_SAMPLE"
+	pressureCmdSetPressure	= "SET_PRESSURE"
+	pressureCmdSetTemp	= "SET_TEMPERATURE"
+	pressureCmdStartSweep	= "START_SWEEP"
+	pressureCmdStop		= "STOP"
+	pressureCmdSelectSample	= "SELECT_SAMPLE"
 )
 
 const (
-	pressureMinKbar  = 0.0
-	pressureMaxKbar  = 25.0
-	pressureDTcDKbar = 0.55
+	pressureMinKbar		= 0.0
+	pressureMaxKbar		= 25.0
+	pressureDTcDKbar	= 0.55
 
-	pressureNoiseFraction = 0.005
+	pressureNoiseFraction	= 0.005
 )
 
 type PressureFrame struct {
-	Phase              string  `json:"phase"`
-	TimeS              float64 `json:"timeS"`
-	PressureKbar       float64 `json:"pressureKbar"`
-	TemperatureK       float64 `json:"temperatureK"`
-	TargetTemperatureK float64 `json:"targetTemperatureK"`
-	CriticalTempK      float64 `json:"criticalTempK"`
-	RhoCMOhmCm         float64 `json:"rhoCMOhmCm"`
-	Regime             string  `json:"regime"`
-	IsSuperconducting  bool    `json:"isSuperconducting"`
+	Phase			string	`json:"phase"`
+	TimeS			float64	`json:"timeS"`
+	PressureKbar		float64	`json:"pressureKbar"`
+	TemperatureK		float64	`json:"temperatureK"`
+	TargetTemperatureK	float64	`json:"targetTemperatureK"`
+	CriticalTempK		float64	`json:"criticalTempK"`
+	RhoCMOhmCm		float64	`json:"rhoCMOhmCm"`
+	Regime			string	`json:"regime"`
+	IsSuperconducting	bool	`json:"isSuperconducting"`
 }
 
 type pressureCommand struct {
-	PressureKbar float64 `json:"pressureKbar"`
-	TargetTK     float64 `json:"targetTK"`
-	FromK        float64 `json:"fromK"`
-	ToK          float64 `json:"toK"`
-	RateKmin     float64 `json:"rateKmin"`
-	SampleIndex  int     `json:"sampleIndex"`
+	PressureKbar	float64	`json:"pressureKbar"`
+	TargetTK	float64	`json:"targetTK"`
+	FromK		float64	`json:"fromK"`
+	ToK		float64	`json:"toK"`
+	RateKmin	float64	`json:"rateKmin"`
+	SampleIndex	int	`json:"sampleIndex"`
 }
 
 type PressureSimulator struct {
-	baseSample Sample
+	baseSample	Sample
 
-	phase         string
-	timeS         float64
-	pressureKbar  float64
-	temperatureK  float64
-	targetTempK   float64
-	sweepFromK    float64
-	sweepToK      float64
-	sweepRateKmin float64
+	phase		string
+	timeS		float64
+	pressureKbar	float64
+	temperatureK	float64
+	targetTempK	float64
+	sweepFromK	float64
+	sweepToK	float64
+	sweepRateKmin	float64
 
-	rng *rand.Rand
+	rng	*rand.Rand
 }
 
 func NewPressureSimulator() LabSimulator {
 	return &PressureSimulator{
 		baseSample: Sample{
-			ID: 0, X: 0.19,
-			TcK: 60.0, AlphaStar: 0.0045, DeltaStarEV: 0.021,
+			ID:	0, X: 0.19,
+			TcK:	60.0, AlphaStar: 0.0045, DeltaStarEV: 0.021,
 		},
-		phase:         PhaseIdle,
-		temperatureK:  100,
-		targetTempK:   100,
-		sweepFromK:    150,
-		sweepToK:      4.2,
-		sweepRateKmin: 6.0,
-		rng:           rand.New(rand.NewSource(time.Now().UnixNano())),
+		phase:		PhaseIdle,
+		temperatureK:	100,
+		targetTempK:	100,
+		sweepFromK:	150,
+		sweepToK:	4.2,
+		sweepRateKmin:	6.0,
+		rng:		rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 }
 
@@ -147,15 +147,15 @@ func (sim *PressureSimulator) Tick(dt float64) (any, bool) {
 	}
 
 	frame := PressureFrame{
-		Phase:              sim.phase,
-		TimeS:              sim.timeS,
-		PressureKbar:       sim.pressureKbar,
-		TemperatureK:       sim.temperatureK,
-		TargetTemperatureK: sim.targetTempK,
-		CriticalTempK:      sample.TcK,
-		RhoCMOhmCm:         rhoNoisy,
-		Regime:             string(regime),
-		IsSuperconducting:  isSC,
+		Phase:			sim.phase,
+		TimeS:			sim.timeS,
+		PressureKbar:		sim.pressureKbar,
+		TemperatureK:		sim.temperatureK,
+		TargetTemperatureK:	sim.targetTempK,
+		CriticalTempK:		sample.TcK,
+		RhoCMOhmCm:		rhoNoisy,
+		Regime:			string(regime),
+		IsSuperconducting:	isSC,
 	}
 	return frame, true
 }

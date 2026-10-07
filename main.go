@@ -13,20 +13,20 @@ import (
 )
 
 const (
-	frameHz  = 60
-	dtFrameS = 1.0 / frameHz
+	frameHz		= 60
+	dtFrameS	= 1.0 / frameHz
 
-	writeWait      = 10 * time.Second
-	pongWait       = 60 * time.Second
-	pingPeriod     = (pongWait * 9) / 10
-	maxMessageSize = 8192
-	inboundQueueSize = 128
+	writeWait		= 10 * time.Second
+	pongWait		= 60 * time.Second
+	pingPeriod		= (pongWait * 9) / 10
+	maxMessageSize		= 16384
+	inboundQueueSize	= 128
 )
 
 var upgrader = websocket.Upgrader{
-	ReadBufferSize:  1024,
-	WriteBufferSize: 1024,
-	CheckOrigin:     func(r *http.Request) bool { return true },
+	ReadBufferSize:		1024,
+	WriteBufferSize:	1024,
+	CheckOrigin:		func(r *http.Request) bool { return true },
 }
 
 type newSimFunc func() simulator.LabSimulator
@@ -39,11 +39,11 @@ func main() {
 	mux := http.NewServeMux()
 
 	routes := map[string]newSimFunc{
-		"/ws/thermal":     simulator.NewThermalSimulator,
-		"/ws/pressure":    simulator.NewPressureSimulator,
-		"/ws/field":       simulator.NewFieldSimulator,
-		"/ws/fluctuation": simulator.NewFluctuationSimulator,
-		"/ws/yprbco":      simulator.NewYPrBCOSimulator,
+		"/ws/thermal":		simulator.NewThermalSimulator,
+		"/ws/pressure":		simulator.NewPressureSimulator,
+		"/ws/field":		simulator.NewFieldSimulator,
+		"/ws/fluctuation":	simulator.NewFluctuationSimulator,
+		"/ws/yprbco":		simulator.NewYPrBCOSimulator,
 	}
 	for path, newSim := range routes {
 		mux.HandleFunc(path, wsHandler(newSim))
@@ -174,10 +174,10 @@ func writeJSON(conn *websocket.Conn, v any) error {
 
 func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) {
 	var head struct {
-		Type   string `json:"type"`
-		Action string `json:"action"`
-		Event  string `json:"event"`
-		Cmd    string `json:"cmd"`
+		Type	string	`json:"type"`
+		Action	string	`json:"action"`
+		Event	string	`json:"event"`
+		Cmd	string	`json:"cmd"`
 	}
 	if err := json.Unmarshal(raw, &head); err != nil {
 		log.Printf("dropping malformed inbound message: %v", err)

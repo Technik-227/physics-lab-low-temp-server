@@ -1,4 +1,4 @@
-package tests
+package simulator
 
 import (
 	"encoding/json"
@@ -205,8 +205,8 @@ func TestSimulator_SetTemperatureClampsToBounds(t *testing.T) {
 func TestSimulator_StartSweepEntersSweeping(t *testing.T) {
 	sim := NewSimulator()
 	sim.HandleCommand(Command{
-		Type: CmdStartSweep, SampleIndex: 3,
-		FromK: 200, ToK: 10, RateKmin: 12,
+		Type:	CmdStartSweep, SampleIndex: 3,
+		FromK:	200, ToK: 10, RateKmin: 12,
 	})
 
 	if sim.phase != PhaseSweeping {
@@ -230,8 +230,8 @@ func TestSimulator_StartSweepRejectsInvalidSampleIndex(t *testing.T) {
 	sim := NewSimulator()
 	sim.HandleCommand(Command{Type: CmdSelectSample, SampleIndex: 5})
 	sim.HandleCommand(Command{
-		Type: CmdStartSweep, SampleIndex: 999,
-		FromK: 200, ToK: 10, RateKmin: 12,
+		Type:	CmdStartSweep, SampleIndex: 999,
+		FromK:	200, ToK: 10, RateKmin: 12,
 	})
 	if sim.sampleIndex != 5 {
 		t.Errorf("expected sampleIndex to remain 5 when an invalid index is given, got %d", sim.sampleIndex)
@@ -446,9 +446,9 @@ func TestYPrBCOHandleMessage_MalformedPayloadDoesNotPanic(t *testing.T) {
 
 func TestExtractPayload(t *testing.T) {
 	cases := []struct {
-		name string
-		raw  string
-		want string
+		name	string
+		raw	string
+		want	string
 	}{
 		{"data envelope", `{"type":"X","data":{"a":1}}`, `{"a":1}`},
 		{"payload envelope", `{"type":"X","payload":{"a":2}}`, `{"a":2}`},
@@ -476,10 +476,10 @@ func TestExtractPayload(t *testing.T) {
 
 func TestNormalizeCmdType(t *testing.T) {
 	cases := map[string]string{
-		"CMD_SET_TEMPERATURE": "SET_TEMPERATURE",
-		"SET_TEMPERATURE":     "SET_TEMPERATURE",
-		"cmd_set_temperature": "SET_TEMPERATURE",
-		"  CMD_STOP  ":        "STOP",
+		"CMD_SET_TEMPERATURE":	"SET_TEMPERATURE",
+		"SET_TEMPERATURE":	"SET_TEMPERATURE",
+		"cmd_set_temperature":	"SET_TEMPERATURE",
+		"  CMD_STOP  ":		"STOP",
 	}
 	for in, want := range cases {
 		if got := NormalizeCmdType(in); got != want {

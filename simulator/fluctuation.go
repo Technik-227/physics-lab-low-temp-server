@@ -8,68 +8,68 @@ import (
 )
 
 const (
-	fluctCmdSelectSample = "SELECT_SAMPLE"
-	fluctCmdSetTemp      = "SET_TEMPERATURE"
-	fluctCmdStartSweep   = "START_SWEEP"
-	fluctCmdStop         = "STOP"
+	fluctCmdSelectSample	= "SELECT_SAMPLE"
+	fluctCmdSetTemp		= "SET_TEMPERATURE"
+	fluctCmdStartSweep	= "START_SWEEP"
+	fluctCmdStop		= "STOP"
 )
 
 const RegimeFluctuation Regime = "FLUCTUATION"
 
 const (
-	flAmplitudeMOhmCmInv = 0.015
-	flWindowMultiplier   = 1.5
-	fluctNoiseFraction   = 0.005
+	flAmplitudeMOhmCmInv	= 0.015
+	flWindowMultiplier	= 1.5
+	fluctNoiseFraction	= 0.005
 )
 
 type FluctuationFrame struct {
-	Phase                          string  `json:"phase"`
-	TimeS                          float64 `json:"timeS"`
-	SampleIndex                    int     `json:"sampleIndex"`
-	X                              float64 `json:"x"`
-	TemperatureK                   float64 `json:"temperatureK"`
-	TargetTemperatureK             float64 `json:"targetTemperatureK"`
-	CriticalTempK                  float64 `json:"criticalTempK"`
-	RhoCMOhmCm                     float64 `json:"rhoCMOhmCm"`
-	FluctuationConductivityInvMOhm float64 `json:"fluctuationConductivityInvMOhmCm"`
-	Regime                         string  `json:"regime"`
-	IsSuperconducting              bool    `json:"isSuperconducting"`
+	Phase				string	`json:"phase"`
+	TimeS				float64	`json:"timeS"`
+	SampleIndex			int	`json:"sampleIndex"`
+	X				float64	`json:"x"`
+	TemperatureK			float64	`json:"temperatureK"`
+	TargetTemperatureK		float64	`json:"targetTemperatureK"`
+	CriticalTempK			float64	`json:"criticalTempK"`
+	RhoCMOhmCm			float64	`json:"rhoCMOhmCm"`
+	FluctuationConductivityInvMOhm	float64	`json:"fluctuationConductivityInvMOhmCm"`
+	Regime				string	`json:"regime"`
+	IsSuperconducting		bool	`json:"isSuperconducting"`
 }
 
 type fluctuationCommand struct {
-	SampleIndex int     `json:"sampleIndex"`
-	SampleID    int     `json:"sampleId"`
-	TargetTK    float64 `json:"targetTK"`
-	FromK       float64 `json:"fromK"`
-	ToK         float64 `json:"toK"`
-	RateKmin    float64 `json:"rateKmin"`
+	SampleIndex	int	`json:"sampleIndex"`
+	SampleID	int	`json:"sampleId"`
+	TargetTK	float64	`json:"targetTK"`
+	FromK		float64	`json:"fromK"`
+	ToK		float64	`json:"toK"`
+	RateKmin	float64	`json:"rateKmin"`
 }
 
 type FluctuationSimulator struct {
-	samples       []Sample
-	sampleIndex   int
-	phase         string
-	timeS         float64
-	temperatureK  float64
-	targetTempK   float64
-	sweepFromK    float64
-	sweepToK      float64
-	sweepRateKmin float64
+	samples		[]Sample
+	sampleIndex	int
+	phase		string
+	timeS		float64
+	temperatureK	float64
+	targetTempK	float64
+	sweepFromK	float64
+	sweepToK	float64
+	sweepRateKmin	float64
 
-	rng *rand.Rand
+	rng	*rand.Rand
 }
 
 func NewFluctuationSimulator() LabSimulator {
 	return &FluctuationSimulator{
-		samples:       buildSamples(),
-		sampleIndex:   1,
-		phase:         PhaseIdle,
-		temperatureK:  100,
-		targetTempK:   100,
-		sweepFromK:    150,
-		sweepToK:      4.2,
-		sweepRateKmin: 6.0,
-		rng:           rand.New(rand.NewSource(time.Now().UnixNano())),
+		samples:	buildSamples(),
+		sampleIndex:	1,
+		phase:		PhaseIdle,
+		temperatureK:	100,
+		targetTempK:	100,
+		sweepFromK:	150,
+		sweepToK:	4.2,
+		sweepRateKmin:	6.0,
+		rng:		rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 }
 
@@ -177,17 +177,17 @@ func (sim *FluctuationSimulator) Tick(dt float64) (any, bool) {
 	}
 
 	frame := FluctuationFrame{
-		Phase:                          sim.phase,
-		TimeS:                          sim.timeS,
-		SampleIndex:                    sample.ID,
-		X:                              sample.X,
-		TemperatureK:                   sim.temperatureK,
-		TargetTemperatureK:             sim.targetTempK,
-		CriticalTempK:                  sample.TcK,
-		RhoCMOhmCm:                     rhoNoisy,
-		FluctuationConductivityInvMOhm: flSigma,
-		Regime:                         string(regime),
-		IsSuperconducting:              isSC,
+		Phase:				sim.phase,
+		TimeS:				sim.timeS,
+		SampleIndex:			sample.ID,
+		X:				sample.X,
+		TemperatureK:			sim.temperatureK,
+		TargetTemperatureK:		sim.targetTempK,
+		CriticalTempK:			sample.TcK,
+		RhoCMOhmCm:			rhoNoisy,
+		FluctuationConductivityInvMOhm:	flSigma,
+		Regime:				string(regime),
+		IsSuperconducting:		isSC,
 	}
 	return frame, true
 }

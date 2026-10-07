@@ -1,4 +1,4 @@
-package tests
+package main
 
 import (
 	"encoding/json"
@@ -21,11 +21,11 @@ func newTestServer(t *testing.T) (*httptest.Server, string) {
 
 	mux := http.NewServeMux()
 	routes := map[string]newSimFunc{
-		"/ws/thermal":     simulator.NewThermalSimulator,
-		"/ws/pressure":    simulator.NewPressureSimulator,
-		"/ws/field":       simulator.NewFieldSimulator,
-		"/ws/fluctuation": simulator.NewFluctuationSimulator,
-		"/ws/yprbco":      simulator.NewYPrBCOSimulator,
+		"/ws/thermal":		simulator.NewThermalSimulator,
+		"/ws/pressure":		simulator.NewPressureSimulator,
+		"/ws/field":		simulator.NewFieldSimulator,
+		"/ws/fluctuation":	simulator.NewFluctuationSimulator,
+		"/ws/yprbco":		simulator.NewYPrBCOSimulator,
 	}
 	for path, newSim := range routes {
 		mux.HandleFunc(path, wsHandler(newSim))
@@ -78,8 +78,6 @@ func readFrameUntil(t *testing.T, conn *websocket.Conn, timeout time.Duration, p
 		}
 	}
 }
-
-// ── Basic connectivity ─────────────────────────────────────────────────────
 
 func TestHealthz(t *testing.T) {
 	srv, _ := newTestServer(t)
@@ -143,8 +141,8 @@ func TestYPrBCOEndpoint_StartSweepReachesTarget(t *testing.T) {
 	defer conn.Close()
 
 	cmd := map[string]any{
-		"type": "CMD_START_SWEEP", "sampleIndex": 1,
-		"fromK": 100, "toK": 95, "rateKmin": 6000, // fast sweep for a quick test
+		"type":	"CMD_START_SWEEP", "sampleIndex": 1,
+		"fromK":	100, "toK": 95, "rateKmin": 6000,
 	}
 	if err := conn.WriteJSON(cmd); err != nil {
 		t.Fatalf("write command failed: %v", err)
@@ -190,15 +188,13 @@ func TestDefaultWsRoute_FallsBackToYPrBCO(t *testing.T) {
 	defer conn.Close()
 
 	frame := readFrameUntil(t, conn, 2*time.Second, func(f map[string]any) bool {
-		_, ok := f["rhoCMOhmCm"] // yprbco-specific field
+		_, ok := f["rhoCMOhmCm"]
 		return ok
 	})
 	if _, ok := frame["criticalTempK"]; !ok {
 		t.Errorf("expected default /ws route to behave like yprbco, got %#v", frame)
 	}
 }
-
-// ── Thermal Lab (enveloped frames) ──────────────────────────────────────────
 
 func TestThermalEndpoint_EmitsEnvelopedStateFrames(t *testing.T) {
 	srv, wsURL := newTestServer(t)
@@ -246,8 +242,6 @@ func TestThermalEndpoint_SetBaseTempCommand(t *testing.T) {
 	}
 }
 
-// ── Pressure Lab ────────────────────────────────────────────────────────────
-
 func TestPressureEndpoint_SetPressureShiftsCriticalTemp(t *testing.T) {
 	srv, wsURL := newTestServer(t)
 	defer srv.Close()
@@ -276,8 +270,6 @@ func TestPressureEndpoint_SetPressureShiftsCriticalTemp(t *testing.T) {
 	}
 }
 
-// ── Field Lab ───────────────────────────────────────────────────────────────
-
 func TestFieldEndpoint_PerpendicularFieldSuppressesLessThanParallel(t *testing.T) {
 	srv, wsURL := newTestServer(t)
 	defer srv.Close()
@@ -285,7 +277,6 @@ func TestFieldEndpoint_PerpendicularFieldSuppressesLessThanParallel(t *testing.T
 	conn := dial(t, wsURL+"/ws/field")
 	defer conn.Close()
 
-	// Field parallel to c-axis (angle 0): maximal suppression.
 	must(t, conn.WriteJSON(map[string]any{"type": "SET_ANGLE", "angleDeg": 0}))
 	must(t, conn.WriteJSON(map[string]any{"type": "SET_FIELD", "fieldOe": 50000}))
 	parallelFrame := readFrameUntil(t, conn, 2*time.Second, func(f map[string]any) bool {
@@ -294,7 +285,6 @@ func TestFieldEndpoint_PerpendicularFieldSuppressesLessThanParallel(t *testing.T
 	})
 	parallelTc, _ := parallelFrame["criticalTempK"].(float64)
 
-	// Field in-plane (angle 90): minimal suppression.
 	must(t, conn.WriteJSON(map[string]any{"type": "SET_ANGLE", "angleDeg": 90}))
 	perpFrame := readFrameUntil(t, conn, 2*time.Second, func(f map[string]any) bool {
 		angle, _ := f["angleDeg"].(float64)
@@ -306,8 +296,6 @@ func TestFieldEndpoint_PerpendicularFieldSuppressesLessThanParallel(t *testing.T
 		t.Errorf("expected perpendicular-field Tc (%v) > parallel-field Tc (%v)", perpTc, parallelTc)
 	}
 }
-
-// ── Fluctuation Lab ─────────────────────────────────────────────────────────
 
 func TestFluctuationEndpoint_SelectSample(t *testing.T) {
 	srv, wsURL := newTestServer(t)
@@ -327,22 +315,18 @@ func TestFluctuationEndpoint_SelectSample(t *testing.T) {
 	}
 }
 
-// ── Lifecycle: client disconnect is handled cleanly ─────────────────────────
-
 func TestServer_HandlesClientDisconnectGracefully(t *testing.T) {
 	srv, wsURL := newTestServer(t)
 	defer srv.Close()
 
 	conn := dial(t, wsURL+"/ws/yprbco")
-	// Read at least one frame to confirm the connection is fully live.
+
 	readFrameUntil(t, conn, 2*time.Second, func(f map[string]any) bool { return true })
 
 	if err := conn.Close(); err != nil {
 		t.Fatalf("client close failed: %v", err)
 	}
 
-	// The server should not crash or hang; opening a fresh connection
-	// immediately afterward should still succeed.
 	conn2 := dial(t, wsURL+"/ws/yprbco")
 	defer conn2.Close()
 	readFrameUntil(t, conn2, 2*time.Second, func(f map[string]any) bool { return true })
@@ -388,7 +372,6 @@ func TestServer_MalformedMessageDoesNotCrashConnection(t *testing.T) {
 		t.Fatalf("write failed: %v", err)
 	}
 
-	// The connection should still be alive and continue streaming frames.
 	readFrameUntil(t, conn, 2*time.Second, func(f map[string]any) bool {
 		_, ok := f["phase"]
 		return ok

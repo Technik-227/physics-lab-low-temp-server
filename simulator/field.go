@@ -8,74 +8,74 @@ import (
 )
 
 const (
-	fieldCmdSetField   = "SET_FIELD"
-	fieldCmdSetAngle   = "SET_ANGLE"
-	fieldCmdSetTemp    = "SET_TEMPERATURE"
-	fieldCmdStartSweep = "START_SWEEP"
-	fieldCmdStop       = "STOP"
+	fieldCmdSetField	= "SET_FIELD"
+	fieldCmdSetAngle	= "SET_ANGLE"
+	fieldCmdSetTemp		= "SET_TEMPERATURE"
+	fieldCmdStartSweep	= "START_SWEEP"
+	fieldCmdStop		= "STOP"
 )
 
 const (
-	fieldMinOe = 0.0
-	fieldMaxOe = 90000.0
+	fieldMinOe	= 0.0
+	fieldMaxOe	= 90000.0
 
-	fieldDTcDKOe     = 0.35
-	fieldWidthPerKOe = 0.4
+	fieldDTcDKOe		= 0.35
+	fieldWidthPerKOe	= 0.4
 
-	fieldNoiseFraction = 0.005
+	fieldNoiseFraction	= 0.005
 )
 
 type FieldFrame struct {
-	Phase              string  `json:"phase"`
-	TimeS              float64 `json:"timeS"`
-	FieldOe            float64 `json:"fieldOe"`
-	AngleDeg           float64 `json:"angleDeg"`
-	TemperatureK       float64 `json:"temperatureK"`
-	TargetTemperatureK float64 `json:"targetTemperatureK"`
-	CriticalTempK      float64 `json:"criticalTempK"`
-	RhoCMOhmCm         float64 `json:"rhoCMOhmCm"`
-	Regime             string  `json:"regime"`
-	IsSuperconducting  bool    `json:"isSuperconducting"`
+	Phase			string	`json:"phase"`
+	TimeS			float64	`json:"timeS"`
+	FieldOe			float64	`json:"fieldOe"`
+	AngleDeg		float64	`json:"angleDeg"`
+	TemperatureK		float64	`json:"temperatureK"`
+	TargetTemperatureK	float64	`json:"targetTemperatureK"`
+	CriticalTempK		float64	`json:"criticalTempK"`
+	RhoCMOhmCm		float64	`json:"rhoCMOhmCm"`
+	Regime			string	`json:"regime"`
+	IsSuperconducting	bool	`json:"isSuperconducting"`
 }
 
 type fieldCommand struct {
-	FieldOe  float64 `json:"fieldOe"`
-	AngleDeg float64 `json:"angleDeg"`
-	TargetTK float64 `json:"targetTK"`
-	FromK    float64 `json:"fromK"`
-	ToK      float64 `json:"toK"`
-	RateKmin float64 `json:"rateKmin"`
+	FieldOe		float64	`json:"fieldOe"`
+	AngleDeg	float64	`json:"angleDeg"`
+	TargetTK	float64	`json:"targetTK"`
+	FromK		float64	`json:"fromK"`
+	ToK		float64	`json:"toK"`
+	RateKmin	float64	`json:"rateKmin"`
 }
 
 type FieldSimulator struct {
-	baseSample Sample
+	baseSample	Sample
 
-	phase         string
-	timeS         float64
-	fieldOe       float64
-	angleDeg      float64
-	temperatureK  float64
-	targetTempK   float64
-	sweepFromK    float64
-	sweepToK      float64
-	sweepRateKmin float64
+	phase		string
+	timeS		float64
+	fieldOe		float64
+	angleDeg	float64
+	temperatureK	float64
+	targetTempK	float64
+	sweepFromK	float64
+	sweepToK	float64
+	sweepRateKmin	float64
 
-	rng *rand.Rand
+	rng	*rand.Rand
 }
 
 func NewFieldSimulator() LabSimulator {
 	return &FieldSimulator{
 		baseSample: Sample{
-			ID: 0, X: 0.00,
-			TcK: 91.0, AlphaStar: 0.0028, DeltaStarEV: 0.0095,
+			ID:	0, X: 0.00,
+			TcK:	91.0, AlphaStar: 0.0028, DeltaStarEV: 0.0095,
 		},
-		phase:         PhaseIdle,
-		temperatureK:  100,
-		targetTempK:   100,
-		sweepFromK:    150,
-		sweepToK:      4.2,
-		sweepRateKmin: 6.0,
-		rng:           rand.New(rand.NewSource(time.Now().UnixNano())),
+		phase:		PhaseIdle,
+		temperatureK:	100,
+		targetTempK:	100,
+		sweepFromK:	150,
+		sweepToK:	4.2,
+		sweepRateKmin:	6.0,
+		rng:		rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 }
 
@@ -159,16 +159,16 @@ func (sim *FieldSimulator) Tick(dt float64) (any, bool) {
 	}
 
 	frame := FieldFrame{
-		Phase:              sim.phase,
-		TimeS:              sim.timeS,
-		FieldOe:            sim.fieldOe,
-		AngleDeg:           sim.angleDeg,
-		TemperatureK:       sim.temperatureK,
-		TargetTemperatureK: sim.targetTempK,
-		CriticalTempK:      sample.TcK,
-		RhoCMOhmCm:         rhoNoisy,
-		Regime:             string(regime),
-		IsSuperconducting:  isSC,
+		Phase:			sim.phase,
+		TimeS:			sim.timeS,
+		FieldOe:		sim.fieldOe,
+		AngleDeg:		sim.angleDeg,
+		TemperatureK:		sim.temperatureK,
+		TargetTemperatureK:	sim.targetTempK,
+		CriticalTempK:		sample.TcK,
+		RhoCMOhmCm:		rhoNoisy,
+		Regime:			string(regime),
+		IsSuperconducting:	isSC,
 	}
 	return frame, true
 }

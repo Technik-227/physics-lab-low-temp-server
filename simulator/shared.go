@@ -1,4 +1,4 @@
-package main
+package simulator
 
 import (
 	"bytes"
@@ -10,14 +10,6 @@ type LabSimulator interface {
 	HandleMessage(msgType string, raw json.RawMessage)
 	Tick(dt float64) (any, bool)
 }
-
-const (
-	PhaseIdle          = "IDLE"
-	PhaseManual        = "MANUAL"
-	PhaseSweeping      = "SWEEPING"
-	PhaseMeasuring     = "MEASURING"
-	PhaseQuenchWarning = "QUENCH_WARNING"
-)
 
 const (
 	EvtState         = "STATE"
