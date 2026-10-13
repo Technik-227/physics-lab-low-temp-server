@@ -35,6 +35,13 @@ type eventDrainer interface {
 	DrainEvents() []any
 }
 
+// commandFlusher is implemented by simulators that queue inbound commands internally
+// (e.g. SchubnikovSimulator). Flushing applies them immediately so the client gets the
+// acknowledgement and new state without waiting for the next 60 Hz tick.
+type commandFlusher interface {
+	FlushCommands() (any, bool)
+}
+
 var _ simulator.LabSimulator = (*simulator.SchubnikovSimulator)(nil)
 
 func newSchubnikov() simulator.LabSimulator { return simulator.NewSchubnikovSimulator() }
@@ -100,7 +107,9 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 
 	msgCh := make(chan json.RawMessage, inboundQueueSize)
 	readErrCh := make(chan error, 1)
-	go readPump(conn, msgCh, readErrCh)
+	done := make(chan struct{})
+	defer close(done)
+	go readPump(conn, msgCh, readErrCh, done)
 
 	ticker := time.NewTicker(time.Second / frameHz)
 	defer ticker.Stop()
@@ -114,6 +123,9 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 			dispatchMessage(sim, raw)
 			drainInbound(sim, msgCh)
 
+			if err := flushCommands(conn, sim); err != nil {
+				return
+			}
 			if err := flushEvents(conn, sim); err != nil {
 				return
 			}
@@ -161,6 +173,17 @@ func drainInbound(sim simulator.LabSimulator, msgCh <-chan json.RawMessage) {
 	}
 }
 
+func flushCommands(conn *websocket.Conn, sim simulator.LabSimulator) error {
+	f, ok := sim.(commandFlusher)
+	if !ok {
+		return nil
+	}
+	if frame, send := f.FlushCommands(); send {
+		return writeJSON(conn, frame)
+	}
+	return nil
+}
+
 func flushEvents(conn *websocket.Conn, sim simulator.LabSimulator) error {
 	drainer, ok := sim.(eventDrainer)
 	if !ok {
@@ -180,6 +203,13 @@ func writeJSON(conn *websocket.Conn, v any) error {
 }
 
 func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) {
+	// a malformed command must never take the whole server down
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("recovered from panic while handling message: %v", r)
+		}
+	}()
+
 	var head struct {
 		Type   string `json:"type"`
 		Action string `json:"action"`
@@ -205,15 +235,22 @@ func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) {
 	sim.HandleMessage(msgType, raw)
 }
 
-func readPump(conn *websocket.Conn, msgCh chan<- json.RawMessage, errCh chan<- error) {
+// readPump is the only reader of the socket. It hands raw frames to the dispatcher loop over a
+// buffered channel, so a slow simulation tick never blocks the network read.
+func readPump(conn *websocket.Conn, msgCh chan<- json.RawMessage, errCh chan<- error, done <-chan struct{}) {
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
-			errCh <- err
+			select {
+			case errCh <- err:
+			default:
+			}
 			return
 		}
 		select {
 		case msgCh <- data:
+		case <-done:
+			return
 		default:
 			log.Printf("inbound command queue full; dropping message")
 		}

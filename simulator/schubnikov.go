@@ -8,8 +8,13 @@ import (
 	"time"
 )
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Commands, phases, constants
+// ─────────────────────────────────────────────────────────────────────────────
+
 const (
-	schCmdSetUnitMode = "CMD_SET_UNIT_MODE"
+	schCmdSetCurve    = "CMD_SET_CURVE"
+	schCmdSetUnitMode = "CMD_SET_UNIT_MODE" // legacy (2-mode clients): "mOhm_cm" → curve 1, "uOhm_cm" → curve 2
 	schCmdSetCurrent  = "CMD_SET_CURRENT"
 	schCmdStartSweep  = "CMD_START_SWEEP"
 	schCmdStep        = "CMD_STEP"
@@ -60,11 +65,150 @@ const (
 	schMaxRate     = 30.0
 	schDefaultRate = 10.0
 
-	schNoiseRelSigma  = 1e-3
-	schNoiseAbsSigmaV = 2e-8
+	// Reading noise: relative part is common to every curve, the absolute floor is per curve
+	// (see schCurveSpecs.NoiseAbsV) so that small signals stay readable.
+	schNoiseRelSigma = 1e-3
 
 	schGridNodeEps = 1e-9
+
+	// Upper bound for commands queued between two simulation ticks (the dispatcher drains
+	// at most inboundQueueSize per tick, so this is only a safety net).
+	schMaxPending = 256
 )
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Seven resistivity models (authoritative copy; the React client mirrors them for offline mode)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const (
+	schCurveCount   = 7
+	schDefaultCurve = 1
+)
+
+type schKind int
+
+const (
+	schKindHopping  schKind = iota // ρ₁(T) = S·(45.44 + 17750/(T+1))
+	schKindMetallic                // ρ₂(T) = S·(530 + 0.733·T + 135·exp(−(T−25)/18))
+	schKindHTSC                    // ρ(T)  = S·(Rho0 + A·T + B·exp(−T/T0))
+)
+
+// schCurveSpec describes one sample. S(T) = 1/(1+exp(−(T−TcK)/WidthK)) switches the resistivity off below Tc.
+type schCurveSpec struct {
+	Kind      schKind
+	Unit      string
+	TcK       float64
+	WidthK    float64
+	Rho0      float64
+	A         float64
+	B         float64
+	T0        float64
+	NoiseAbsV float64
+}
+
+// Index 0 is unused so that array index == curve number (1…7).
+// Curves 3–7 are in mΩ·cm; their parameters live only in this table.
+var schCurveSpecs = [schCurveCount + 1]schCurveSpec{
+	1: {Kind: schKindHopping, Unit: schUnitMOhmCm, TcK: 22, WidthK: 2.0, NoiseAbsV: 2e-8},
+	2: {Kind: schKindMetallic, Unit: schUnitUOhmCm, TcK: 20, WidthK: 1.5, NoiseAbsV: 2e-8},
+	3: {Kind: schKindHTSC, Unit: schUnitMOhmCm, TcK: 90, WidthK: 1.2, Rho0: 0.4, A: 0.005, B: 0, T0: 60, NoiseAbsV: 1e-9},
+	4: {Kind: schKindHTSC, Unit: schUnitMOhmCm, TcK: 72, WidthK: 1.5, Rho0: 0.9, A: 0.007, B: 1.5, T0: 70, NoiseAbsV: 1e-9},
+	5: {Kind: schKindHTSC, Unit: schUnitMOhmCm, TcK: 58, WidthK: 1.8, Rho0: 1.8, A: 0.009, B: 6, T0: 80, NoiseAbsV: 1e-9},
+	6: {Kind: schKindHTSC, Unit: schUnitMOhmCm, TcK: 40, WidthK: 2.2, Rho0: 3.5, A: 0.012, B: 18, T0: 90, NoiseAbsV: 1e-9},
+	7: {Kind: schKindHTSC, Unit: schUnitMOhmCm, TcK: 28, WidthK: 2.6, Rho0: 6.0, A: 0.015, B: 42, T0: 100, NoiseAbsV: 1e-9},
+}
+
+func schValidCurve(id int) bool { return id >= 1 && id <= schCurveCount }
+
+func schLegacyUnitToCurve(unit string) (int, bool) {
+	switch unit {
+	case schUnitMOhmCm:
+		return 1, true
+	case schUnitUOhmCm:
+		return 2, true
+	}
+	return 0, false
+}
+
+func schSigmoid(x float64) float64 { return 1 / (1 + math.Exp(-x)) }
+
+// schRhoN is the pure model ρ(T) of curve `id` in the curve's native unit.
+func schRhoN(id int, t float64) float64 {
+	c := schCurveSpecs[id]
+	t = math.Max(schTMinK, math.Min(schTMaxK, t))
+	s := schSigmoid((t - c.TcK) / c.WidthK)
+	if s < schZeroSwitch {
+		return 0
+	}
+	switch c.Kind {
+	case schKindHopping:
+		return s * (45.44 + 17750/(t+1))
+	case schKindMetallic:
+		return s * (530 + 0.733*t + 135*math.Exp(-(t-25)/18))
+	default:
+		return s * (c.Rho0 + c.A*t + c.B*math.Exp(-t/c.T0))
+	}
+}
+
+func schToOhmCm(unit string) float64 {
+	if unit == schUnitUOhmCm {
+		return 1e-6
+	}
+	return 1e-3
+}
+
+// 1 – 1.2 – 1.5 – 2 – 2.5 – 3 – 4 – 5 – 6 – 7 – 8 – 10 ladder (same as niceCeil in physicsEngine.js).
+var schNiceLadder = [...]float64{1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 10}
+
+func schNiceCeil(x float64) float64 {
+	if !(x > 0) {
+		return 1
+	}
+	mag := math.Pow(10, math.Floor(math.Log10(x)))
+	n := x / mag
+	for _, m := range schNiceLadder {
+		if n <= m+1e-9 {
+			return m * mag
+		}
+	}
+	return 10 * mag
+}
+
+// Per-curve 101-point datasets (0…300 K, 3 K step) and the matching chart y-range.
+var (
+	schDatasets [schCurveCount + 1][]float64
+	schYMax     [schCurveCount + 1]float64
+)
+
+func init() {
+	for id := 1; id <= schCurveCount; id++ {
+		g := make([]float64, schGridPoints)
+		peak := 0.0
+		for i := range g {
+			g[i] = schRhoN(id, float64(i)*schGridStepK)
+			peak = math.Max(peak, g[i])
+		}
+		schDatasets[id] = g
+		schYMax[id] = schNiceCeil(peak * 1.06)
+	}
+}
+
+// schRhoAt returns the dataset value on grid nodes and the model value in between.
+func schRhoAt(id int, t float64) float64 {
+	idx := int(math.Round(t / schGridStepK))
+	if idx >= 0 && idx < schGridPoints && math.Abs(float64(idx)*schGridStepK-t) < schGridNodeEps {
+		return schDatasets[id][idx]
+	}
+	return schRhoN(id, t)
+}
+
+func schVoltageFromRho(id int, rhoNative, currentMA float64) float64 {
+	return (currentMA * 1e-3) * (rhoNative * schToOhmCm(schCurveSpecs[id].Unit)) * schGeometryFactorPerCm
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Wire protocol
+// ─────────────────────────────────────────────────────────────────────────────
 
 type SchubnikovCommand struct {
 	Type    string          `json:"type"`
@@ -78,7 +222,8 @@ type SchubnikovEnvelope struct {
 }
 
 type SchubnikovStartPayload struct {
-	UnitMode         string  `json:"unitMode"`
+	Curve            int     `json:"curve"`
+	UnitMode         string  `json:"unitMode,omitempty"` // legacy
 	StartK           float64 `json:"startK"`
 	RateKPerS        float64 `json:"rateKPerS"`
 	Mode             string  `json:"mode"`
@@ -87,7 +232,9 @@ type SchubnikovStartPayload struct {
 
 type SchubnikovFrame struct {
 	Phase             SchubnikovPhase `json:"phase"`
-	UnitMode          string          `json:"unitMode"`
+	Curve             int             `json:"curve"`
+	Unit              string          `json:"unit"`
+	YMax              float64         `json:"yMax"`
 	Timestamp         float64         `json:"timestamp"`
 	LowerProgress     float64         `json:"lowerProgress"`
 	TemperatureK      float64         `json:"temperatureK"`
@@ -99,81 +246,19 @@ type SchubnikovFrame struct {
 	Ack               int64           `json:"ack"`
 }
 
-func schSigmoid(x float64) float64 { return 1 / (1 + math.Exp(-x)) }
-
-func schRho1(t float64) float64 {
-	s := schSigmoid((t - 22) / 2.0)
-	if s < schZeroSwitch {
-		return 0
-	}
-	return s * (45.44 + 17750/(t+1))
-}
-
-func schRho2(t float64) float64 {
-	s := schSigmoid((t - 20) / 1.5)
-	if s < schZeroSwitch {
-		return 0
-	}
-	return s * (530 + 0.733*t + 135*math.Exp(-(t-25)/18))
-}
-
-func schRhoModel(unit string, t float64) float64 {
-	t = math.Max(schTMinK, math.Min(schTMaxK, t))
-	if unit == schUnitUOhmCm {
-		return schRho2(t)
-	}
-	return schRho1(t)
-}
-
-func schTcOf(unit string) float64 {
-	if unit == schUnitUOhmCm {
-		return 20
-	}
-	return 22
-}
-
-func schToOhmCm(unit string) float64 {
-	if unit == schUnitUOhmCm {
-		return 1e-6
-	}
-	return 1e-3
-}
-
-func schValidUnit(u string) bool { return u == schUnitMOhmCm || u == schUnitUOhmCm }
-
-var schDatasets = map[string][]float64{}
-
-func init() {
-	for _, u := range []string{schUnitMOhmCm, schUnitUOhmCm} {
-		g := make([]float64, schGridPoints)
-		for i := range g {
-			g[i] = schRhoModel(u, float64(i)*schGridStepK)
-		}
-		schDatasets[u] = g
-	}
-}
-
-func schRhoAt(unit string, t float64) float64 {
-	idx := int(math.Round(t / schGridStepK))
-	if idx >= 0 && idx < schGridPoints && math.Abs(float64(idx)*schGridStepK-t) < schGridNodeEps {
-		if g, ok := schDatasets[unit]; ok {
-			return g[idx]
-		}
-	}
-	return schRhoModel(unit, t)
-}
-
-func schVoltageFromRho(unit string, rhoNative, currentMA float64) float64 {
-	return (currentMA * 1e-3) * (rhoNative * schToOhmCm(unit)) * schGeometryFactorPerCm
-}
+// ─────────────────────────────────────────────────────────────────────────────
+// Session: authoritative state machine
+// ─────────────────────────────────────────────────────────────────────────────
 
 type SchubnikovSession struct {
 	mu    sync.Mutex
 	rng   *rand.Rand
 	noisy bool
 
+	pending []SchubnikovCommand // commands received since the last tick, applied in arrival order
+
 	phase     SchubnikovPhase
-	unit      string
+	curve     int
 	discrete  bool
 	startK    float64
 	rate      float64
@@ -193,7 +278,7 @@ func NewSchubnikovSession() *SchubnikovSession {
 		rng:   rand.New(rand.NewSource(time.Now().UnixNano())),
 		noisy: true,
 		phase: schPhaseIdle,
-		unit:  schUnitMOhmCm,
+		curve: schDefaultCurve,
 		rate:  schDefaultRate,
 		dirty: true,
 	}
@@ -205,24 +290,63 @@ func (s *SchubnikovSession) resetLocked() {
 	s.lowerT, s.progress, s.elapsed = 0, 0, 0
 }
 
+func (s *SchubnikovSession) canSwitchCurveLocked() bool {
+	return s.phase == schPhaseIdle || s.phase == schPhaseCompleted
+}
+
+// Enqueue is safe to call from any goroutine; the command is applied at the start of the next Tick.
+func (s *SchubnikovSession) Enqueue(c SchubnikovCommand) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pending) >= schMaxPending {
+		s.pending = s.pending[1:]
+	}
+	s.pending = append(s.pending, c)
+	s.dirty = true
+}
+
+// Apply runs a command immediately (kept for direct callers and tests).
 func (s *SchubnikovSession) Apply(c SchubnikovCommand) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.applyLocked(c)
+}
 
+func (s *SchubnikovSession) drainPendingLocked() {
+	if len(s.pending) == 0 {
+		return
+	}
+	for _, c := range s.pending {
+		s.applyLocked(c)
+	}
+	s.pending = s.pending[:0]
+}
+
+func (s *SchubnikovSession) applyLocked(c SchubnikovCommand) {
 	if c.Seq > s.ack {
 		s.ack = c.Seq
 	}
 	s.dirty = true
 
 	switch c.Type {
+	case schCmdSetCurve:
+		var p struct {
+			Curve int `json:"curve"`
+		}
+		if json.Unmarshal(c.Payload, &p) == nil && schValidCurve(p.Curve) && s.canSwitchCurveLocked() {
+			s.curve = p.Curve
+			s.resetLocked()
+		}
+
 	case schCmdSetUnitMode:
 		var p struct {
 			UnitMode string `json:"unitMode"`
 		}
-		if json.Unmarshal(c.Payload, &p) == nil && schValidUnit(p.UnitMode) &&
-			(s.phase == schPhaseIdle || s.phase == schPhaseCompleted) {
-			s.unit = p.UnitMode
-			s.resetLocked()
+		if json.Unmarshal(c.Payload, &p) == nil && s.canSwitchCurveLocked() {
+			if id, ok := schLegacyUnitToCurve(p.UnitMode); ok {
+				s.curve = id
+				s.resetLocked()
+			}
 		}
 
 	case schCmdSetCurrent:
@@ -238,8 +362,10 @@ func (s *SchubnikovSession) Apply(c SchubnikovCommand) {
 		if s.phase != schPhaseIdle || json.Unmarshal(c.Payload, &p) != nil {
 			return
 		}
-		if schValidUnit(p.UnitMode) {
-			s.unit = p.UnitMode
+		if schValidCurve(p.Curve) {
+			s.curve = p.Curve
+		} else if id, ok := schLegacyUnitToCurve(p.UnitMode); ok {
+			s.curve = id
 		}
 		s.startK = clamp(p.StartK, 0, schMaxStartK)
 		s.rate = clamp(p.RateKPerS, schMinRate, schMaxRate)
@@ -290,10 +416,12 @@ func (s *SchubnikovSession) advanceLocked(dt float64) bool {
 	return false
 }
 
+// Tick applies queued commands, advances the sweep by dt and returns a frame when something changed.
 func (s *SchubnikovSession) Tick(dt float64) (SchubnikovFrame, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.drainPendingLocked()
 	moved := s.advanceLocked(dt)
 	if !moved && !s.dirty {
 		return SchubnikovFrame{}, false
@@ -316,10 +444,13 @@ func (s *SchubnikovSession) gauss() float64 {
 }
 
 func (s *SchubnikovSession) frameLocked() SchubnikovFrame {
+	spec := schCurveSpecs[s.curve]
 	live := s.phase == schPhaseMeasuring || s.phase == schPhaseCompleted
 	f := SchubnikovFrame{
 		Phase:             s.phase,
-		UnitMode:          s.unit,
+		Curve:             s.curve,
+		Unit:              spec.Unit,
+		YMax:              schYMax[s.curve],
 		Timestamp:         s.elapsed,
 		LowerProgress:     s.progress,
 		TemperatureK:      s.tempK,
@@ -328,15 +459,19 @@ func (s *SchubnikovSession) frameLocked() SchubnikovFrame {
 		Ack:               s.ack,
 	}
 	if live {
-		rho := schRhoAt(s.unit, s.tempK)
-		ideal := schVoltageFromRho(s.unit, rho, schSampleCurrentMA)
+		rho := schRhoAt(s.curve, s.tempK)
+		ideal := schVoltageFromRho(s.curve, rho, schSampleCurrentMA)
 		f.Rho = rho
 		f.CurrentMA = schSampleCurrentMA
-		f.VoltageUxV = ideal*(1+schNoiseRelSigma*s.gauss()) + schNoiseAbsSigmaV*s.gauss()
-		f.IsSuperconducting = s.tempK < schTcOf(s.unit)
+		f.VoltageUxV = ideal*(1+schNoiseRelSigma*s.gauss()) + spec.NoiseAbsV*s.gauss()
+		f.IsSuperconducting = s.tempK < spec.TcK
 	}
 	return f
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LabSimulator adapter
+// ─────────────────────────────────────────────────────────────────────────────
 
 type SchubnikovSimulator struct {
 	sess *SchubnikovSession
@@ -346,6 +481,7 @@ func NewSchubnikovSimulator() *SchubnikovSimulator {
 	return &SchubnikovSimulator{sess: NewSchubnikovSession()}
 }
 
+// HandleMessage only parses and queues; the state change happens inside Tick under the session mutex.
 func (x *SchubnikovSimulator) HandleMessage(msgType string, raw json.RawMessage) {
 	var c SchubnikovCommand
 	if err := json.Unmarshal(raw, &c); err != nil {
@@ -354,7 +490,7 @@ func (x *SchubnikovSimulator) HandleMessage(msgType string, raw json.RawMessage)
 	if c.Type == "" {
 		c.Type = msgType
 	}
-	x.sess.Apply(c)
+	x.sess.Enqueue(c)
 }
 
 func (x *SchubnikovSimulator) Tick(dt float64) (any, bool) {
@@ -363,4 +499,10 @@ func (x *SchubnikovSimulator) Tick(dt float64) (any, bool) {
 		return nil, false
 	}
 	return SchubnikovEnvelope{Type: EvtState, Payload: f}, true
+}
+
+// FlushCommands applies queued commands right away (dt = 0) so the client's ack and the new
+// state come back without waiting for the next 60 Hz tick.
+func (x *SchubnikovSimulator) FlushCommands() (any, bool) {
+	return x.Tick(0)
 }
