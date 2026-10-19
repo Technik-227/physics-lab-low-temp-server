@@ -8,18 +8,13 @@ import (
 	"time"
 )
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Commands, phases, constants
-// ─────────────────────────────────────────────────────────────────────────────
-
 const (
-	schCmdSetCurve    = "CMD_SET_CURVE"
-	schCmdSetUnitMode = "CMD_SET_UNIT_MODE" // legacy (2-mode clients): "mOhm_cm" → curve 1, "uOhm_cm" → curve 2
-	schCmdSetCurrent  = "CMD_SET_CURRENT"
-	schCmdStartSweep  = "CMD_START_SWEEP"
-	schCmdStep        = "CMD_STEP"
-	schCmdStop        = "CMD_STOP"
-	schCmdReset       = "CMD_RESET"
+	schCmdSetCurve   = "CMD_SET_CURVE"
+	schCmdSetField   = "CMD_SET_FIELD"
+	schCmdStartSweep = "CMD_START_SWEEP"
+	schCmdStep       = "CMD_STEP"
+	schCmdStop       = "CMD_STOP"
+	schCmdReset      = "CMD_RESET"
 )
 
 const (
@@ -37,173 +32,142 @@ const (
 )
 
 const (
-	schUnitMOhmCm = "mOhm_cm"
-	schUnitUOhmCm = "uOhm_cm"
-)
-
-const (
-	schTMinK      = 0.0
-	schTMaxK      = 300.0
-	schGridPoints = 101
-	schGridStepK  = (schTMaxK - schTMinK) / (schGridPoints - 1) // 3 K
-
-	schLowerDurationS = 6.0
-
+	schTMinK               = 0.0
+	schTMaxK               = 300.0
+	schSweepPoints         = 100
+	schGridStepK           = (schTMaxK - schTMinK) / (schSweepPoints - 1)
+	schBoltzmannEVPerK     = 8.617e-5
+	schStartK              = 0.0
+	schSweepRateKPerS      = 10.0
+	schLowerDurationS      = 6.0
+	schFieldMinOe          = 7.0
+	schFieldMaxOe          = 15.0
+	schFieldStepOe         = 1.0
+	schFieldDefaultOe      = schFieldMinOe
+	schMagnetoCoeffPerOe2  = 2e-4
 	schSampleCurrentMA     = 10.0
 	schProbeSpacingCm      = 0.34
 	schCrossSectionCm2     = 0.6 * 0.4
 	schGeometryFactorPerCm = schProbeSpacingCm / schCrossSectionCm2
-
-	schZeroSwitch = 1e-3
-
-	schSolenoidOePerAmp = 1330.0
-	schMaxFieldKOe      = 15.0
-	schMaxSolenoidA     = schMaxFieldKOe * 1000 / schSolenoidOePerAmp
-
-	schMaxStartK   = 250.0
-	schMinRate     = 1.0
-	schMaxRate     = 30.0
-	schDefaultRate = 10.0
-
-	// Reading noise: relative part is common to every curve, the absolute floor is per curve
-	// (see schCurveSpecs.NoiseAbsV) so that small signals stay readable.
-	schNoiseRelSigma = 1e-3
-
-	schGridNodeEps = 1e-9
-
-	// Upper bound for commands queued between two simulation ticks (the dispatcher drains
-	// at most inboundQueueSize per tick, so this is only a safety net).
-	schMaxPending = 256
+	schNoiseRelSigma       = 1e-3
+	schMaxPending          = 256
 )
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Seven resistivity models (authoritative copy; the React client mirrors them for offline mode)
-// ─────────────────────────────────────────────────────────────────────────────
-
 const (
-	schCurveCount   = 7
+	schCurveCount   = 8
 	schDefaultCurve = 1
 )
 
-type schKind int
-
 const (
-	schKindHopping  schKind = iota // ρ₁(T) = S·(45.44 + 17750/(T+1))
-	schKindMetallic                // ρ₂(T) = S·(530 + 0.733·T + 135·exp(−(T−25)/18))
-	schKindHTSC                    // ρ(T)  = S·(Rho0 + A·T + B·exp(−T/T0))
+	schRhoSourceDataset = iota
+	schRhoSourceFormula
 )
 
-// schCurveSpec describes one sample. S(T) = 1/(1+exp(−(T−TcK)/WidthK)) switches the resistivity off below Tc.
+const schRhoSource = schRhoSourceDataset
+
 type schCurveSpec struct {
-	Kind      schKind
-	Unit      string
-	TcK       float64
-	WidthK    float64
-	Rho0      float64
-	A         float64
-	B         float64
-	T0        float64
-	NoiseAbsV float64
+	TpK   float64
+	Rho0  float64
+	Rho2  float64
+	C     float64
+	EaEV  float64
+	TCutK float64
+
+	NoiseAbsMV float64
 }
 
-// Index 0 is unused so that array index == curve number (1…7).
-// Curves 3–7 are in mΩ·cm; their parameters live only in this table.
 var schCurveSpecs = [schCurveCount + 1]schCurveSpec{
-	1: {Kind: schKindHopping, Unit: schUnitMOhmCm, TcK: 22, WidthK: 2.0, NoiseAbsV: 2e-8},
-	2: {Kind: schKindMetallic, Unit: schUnitUOhmCm, TcK: 20, WidthK: 1.5, NoiseAbsV: 2e-8},
-	3: {Kind: schKindHTSC, Unit: schUnitMOhmCm, TcK: 90, WidthK: 1.2, Rho0: 0.4, A: 0.005, B: 0, T0: 60, NoiseAbsV: 1e-9},
-	4: {Kind: schKindHTSC, Unit: schUnitMOhmCm, TcK: 72, WidthK: 1.5, Rho0: 0.9, A: 0.007, B: 1.5, T0: 70, NoiseAbsV: 1e-9},
-	5: {Kind: schKindHTSC, Unit: schUnitMOhmCm, TcK: 58, WidthK: 1.8, Rho0: 1.8, A: 0.009, B: 6, T0: 80, NoiseAbsV: 1e-9},
-	6: {Kind: schKindHTSC, Unit: schUnitMOhmCm, TcK: 40, WidthK: 2.2, Rho0: 3.5, A: 0.012, B: 18, T0: 90, NoiseAbsV: 1e-9},
-	7: {Kind: schKindHTSC, Unit: schUnitMOhmCm, TcK: 28, WidthK: 2.6, Rho0: 6.0, A: 0.015, B: 42, T0: 100, NoiseAbsV: 1e-9},
+	1: {TpK: 92, Rho2: 0.002127, C: 0.004041, EaEV: 0.03076, NoiseAbsMV: 2e-5}, // Ferromagnetic metal → paramagnetic insulator, Tp ≈ 92 K, peak ≈ 18 mΩ·cm
+	2: {TpK: 82, Rho2: 0.003718, C: 0.00563, EaEV: 0.02821, NoiseAbsMV: 2e-5},  // Tp ≈ 82 K, peak ≈ 25 mΩ·cm
+	3: {TpK: 72, Rho2: 0.006752, C: 0.008536, EaEV: 0.02508, NoiseAbsMV: 2e-5}, // Tp ≈ 72 K, peak ≈ 35 mΩ·cm
+	4: {TpK: 65, Rho2: 0.01183, C: 0.01583, EaEV: 0.02175, NoiseAbsMV: 2e-5},   // Tp ≈ 65 K, peak ≈ 50 mΩ·cm
+	5: {TpK: 48, Rho2: 0.04557, C: 0.039, EaEV: 0.01666, NoiseAbsMV: 2e-5},     // Tp ≈ 48 K, peak ≈ 105 mΩ·cm
+	6: {TpK: 38, Rho2: 0.1316, C: 0.09702, EaEV: 0.01291, NoiseAbsMV: 2e-5},    // Tp ≈ 38 K, peak ≈ 190 mΩ·cm
+	7: {TpK: 28, Rho2: 0.8036, C: 0.2888, EaEV: 0.01051, NoiseAbsMV: 2e-5},     // Tp ≈ 28 K, peak ≈ 630 mΩ·cm
+	8: {TpK: 0, TCutK: 15, C: 1.65, EaEV: 0.004768, NoiseAbsMV: 2e-5},          // pure small-polaron semiconductor: no metallic peak, evaluated at max(T, 15 K), ≈ 990 mΩ·cm there
+}
+
+func schGridTemp(i int) float64 {
+	return schTMinK + float64(i)*(schTMaxK-schTMinK)/float64(schSweepPoints-1)
 }
 
 func schValidCurve(id int) bool { return id >= 1 && id <= schCurveCount }
 
-func schLegacyUnitToCurve(unit string) (int, bool) {
-	switch unit {
-	case schUnitMOhmCm:
-		return 1, true
-	case schUnitUOhmCm:
-		return 2, true
+func schClamp(v, lo, hi float64) float64 { return math.Min(hi, math.Max(lo, v)) }
+
+// schNormalizeField rounds H to the 1 Oe grid and clamps it to [7, 15] Oe.
+// Non-finite input is rejected (ok == false) so that a malformed command never changes the field.
+func schNormalizeField(h float64) (float64, bool) {
+	if math.IsNaN(h) || math.IsInf(h, 0) {
+		return 0, false
 	}
-	return 0, false
+	steps := math.Round((h - schFieldMinOe) / schFieldStepOe)
+	return schClamp(schFieldMinOe+steps*schFieldStepOe, schFieldMinOe, schFieldMaxOe), true
 }
 
-func schSigmoid(x float64) float64 { return 1 / (1 + math.Exp(-x)) }
+// schMagnetoFactor is the field dependence of the resistivity: 1 + k·H².
+func schMagnetoFactor(h float64) float64 { return 1 + schMagnetoCoeffPerOe2*h*h }
 
-// schRhoN is the pure model ρ(T) of curve `id` in the curve's native unit.
-func schRhoN(id int, t float64) float64 {
+// schRhoFormula is the two-regime model ρ(T) of curve `id` at H = 0, in mΩ·cm (see schCurveSpec).
+func schRhoFormula(id int, t float64) float64 {
 	c := schCurveSpecs[id]
+	t = math.Max(c.TCutK, math.Max(schTMinK, math.Min(schTMaxK, t)))
+	if t <= c.TpK {
+		return c.Rho0 + c.Rho2*t*t
+	}
+	return c.C * t * math.Exp(c.EaEV/(schBoltzmannEVPerK*t))
+}
+
+// schRhoDataset looks ρ(T) of curve `id` up in the 100-point table (linear interpolation between grid points;
+// exact at every T_i).
+func schRhoDataset(id int, t float64) float64 {
 	t = math.Max(schTMinK, math.Min(schTMaxK, t))
-	s := schSigmoid((t - c.TcK) / c.WidthK)
-	if s < schZeroSwitch {
+	u := (t - schTMinK) / schGridStepK
+	if r := math.Round(u); math.Abs(u-r) < 1e-9 {
+		return schRhoDatasetTable[id][int(r)]
+	}
+	i := int(math.Floor(u))
+	if i >= schSweepPoints-1 {
+		return schRhoDatasetTable[id][schSweepPoints-1]
+	}
+	f := u - float64(i)
+	return schRhoDatasetTable[id][i]*(1-f) + schRhoDatasetTable[id][i+1]*f
+}
+
+// schRhoZeroField is the model ρ(T) of curve `id` at H = 0, in mΩ·cm, from the configured source.
+func schRhoZeroField(id int, t float64) float64 {
+	if schRhoSource == schRhoSourceFormula {
+		return schRhoFormula(id, t)
+	}
+	return schRhoDataset(id, t)
+}
+
+// schRhoModel is the model resistivity ρ(T, H) in mΩ·cm.
+func schRhoModel(id int, t, fieldH float64) float64 {
+	return schRhoZeroField(id, t) * schMagnetoFactor(fieldH)
+}
+
+// ── U(H), R(H), ρ(H) helpers ────────────────────────────────────────────────
+
+// schResistanceFromRho: R = ρ · L/A.   ρ in mΩ·cm → R in Ω.
+func schResistanceFromRho(rhoMOhmCm float64) float64 {
+	return rhoMOhmCm * 1e-3 * schGeometryFactorPerCm
+}
+
+// schVoltageFromResistance: U = I · R.   mA · Ω = mV.
+func schVoltageFromResistance(rOhm, currentMA float64) float64 { return currentMA * rOhm }
+
+// schResistanceFromVoltage: R(H) = U(H) / I.   mV / mA = Ω.
+func schResistanceFromVoltage(uMV, currentMA float64) float64 {
+	if currentMA <= 0 {
 		return 0
 	}
-	switch c.Kind {
-	case schKindHopping:
-		return s * (45.44 + 17750/(t+1))
-	case schKindMetallic:
-		return s * (530 + 0.733*t + 135*math.Exp(-(t-25)/18))
-	default:
-		return s * (c.Rho0 + c.A*t + c.B*math.Exp(-t/c.T0))
-	}
+	return uMV / currentMA
 }
 
-func schToOhmCm(unit string) float64 {
-	if unit == schUnitUOhmCm {
-		return 1e-6
-	}
-	return 1e-3
-}
-
-// 1 – 1.2 – 1.5 – 2 – 2.5 – 3 – 4 – 5 – 6 – 7 – 8 – 10 ladder (same as niceCeil in physicsEngine.js).
-var schNiceLadder = [...]float64{1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 10}
-
-func schNiceCeil(x float64) float64 {
-	if !(x > 0) {
-		return 1
-	}
-	mag := math.Pow(10, math.Floor(math.Log10(x)))
-	n := x / mag
-	for _, m := range schNiceLadder {
-		if n <= m+1e-9 {
-			return m * mag
-		}
-	}
-	return 10 * mag
-}
-
-// Per-curve 101-point datasets (0…300 K, 3 K step) and the matching chart y-range.
-var (
-	schDatasets [schCurveCount + 1][]float64
-	schYMax     [schCurveCount + 1]float64
-)
-
-func init() {
-	for id := 1; id <= schCurveCount; id++ {
-		g := make([]float64, schGridPoints)
-		peak := 0.0
-		for i := range g {
-			g[i] = schRhoN(id, float64(i)*schGridStepK)
-			peak = math.Max(peak, g[i])
-		}
-		schDatasets[id] = g
-		schYMax[id] = schNiceCeil(peak * 1.06)
-	}
-}
-
-// schRhoAt returns the dataset value on grid nodes and the model value in between.
-func schRhoAt(id int, t float64) float64 {
-	idx := int(math.Round(t / schGridStepK))
-	if idx >= 0 && idx < schGridPoints && math.Abs(float64(idx)*schGridStepK-t) < schGridNodeEps {
-		return schDatasets[id][idx]
-	}
-	return schRhoN(id, t)
-}
-
-func schVoltageFromRho(id int, rhoNative, currentMA float64) float64 {
-	return (currentMA * 1e-3) * (rhoNative * schToOhmCm(schCurveSpecs[id].Unit)) * schGeometryFactorPerCm
+// schResistivityFromResistance: ρ(H) = R(H) · A/L.   R in Ω → ρ in mΩ·cm.
+func schResistivityFromResistance(rOhm float64) float64 {
+	return rOhm / schGeometryFactorPerCm * 1e3
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -221,29 +185,75 @@ type SchubnikovEnvelope struct {
 	Payload any    `json:"payload"`
 }
 
+// SchubnikovStartPayload carries only what the user can still choose. Start temperature and sweep rate are fixed
+// server-side; unknown JSON fields from older clients are ignored.
 type SchubnikovStartPayload struct {
-	Curve            int     `json:"curve"`
-	UnitMode         string  `json:"unitMode,omitempty"` // legacy
-	StartK           float64 `json:"startK"`
-	RateKPerS        float64 `json:"rateKPerS"`
-	Mode             string  `json:"mode"`
-	SolenoidCurrentA float64 `json:"solenoidCurrentA"`
+	Curve  int      `json:"curve"`
+	Mode   string   `json:"mode"`
+	FieldH *float64 `json:"fieldH"`
+}
+
+// SchubnikovMeasurement is the complete table row of one reading. It is embedded in SchubnikovFrame, so the five
+// quantities appear as flat keys of every state frame.
+type SchubnikovMeasurement struct {
+	CurrentI       float64 `json:"currentI"`       // I      [mA]
+	FieldH         float64 `json:"fieldH"`         // H      [Oe]
+	VoltageU       float64 `json:"voltageU"`       // U(H)   [mV]
+	ResistanceR    float64 `json:"resistanceR"`    // R(H)   [Ω]   = U/I
+	ResistivityRho float64 `json:"resistivityRho"` // ρ(H)   [mΩ·cm] = R·A/L
+}
+
+// SchubnikovSweepPoint is one of the 100 sampled points of a sweep: the grid temperature plus the complete
+// telemetry row (I, H, U(H), R(H), ρ(H)). The client stores it in the table of `Curve`; Index (0…99) makes the
+// delivery idempotent, so a point that is received twice simply overwrites itself.
+type SchubnikovSweepPoint struct {
+	Index             int     `json:"index"`
+	Curve             int     `json:"curve"`
+	TemperatureK      float64 `json:"temperatureK"` // T [K], exactly schGridTemp(Index)
+	IsSuperconducting bool    `json:"isSuperconducting"`
+	SchubnikovMeasurement
 }
 
 type SchubnikovFrame struct {
 	Phase             SchubnikovPhase `json:"phase"`
 	Curve             int             `json:"curve"`
-	Unit              string          `json:"unit"`
-	YMax              float64         `json:"yMax"`
 	Timestamp         float64         `json:"timestamp"`
 	LowerProgress     float64         `json:"lowerProgress"`
 	TemperatureK      float64         `json:"temperatureK"`
-	Rho               float64         `json:"rho"`
-	VoltageUxV        float64         `json:"voltageUxV"`
-	CurrentMA         float64         `json:"currentMA"`
 	IsSuperconducting bool            `json:"isSuperconducting"`
-	SolenoidCurrentA  float64         `json:"solenoidCurrentA"`
-	Ack               int64           `json:"ack"`
+	SchubnikovMeasurement
+	// Points holds every sweep point that became due since the previous frame (usually none, never more than
+	// the commands/ticks that produced them). One-shot data: a frame is never re-sent.
+	Points []SchubnikovSweepPoint `json:"points,omitempty"`
+	// Registered is the number of sweep points logged so far in the current sweep (0 … TotalPoints). The client
+	// draws the finished curve only once Registered == TotalPoints (phase COMPLETED).
+	Registered  int   `json:"registered"`
+	TotalPoints int   `json:"totalPoints"`
+	Ack         int64 `json:"ack"`
+}
+
+// schMeasure computes one reading. z1 / z2 are standard-normal draws for the relative / absolute voltage noise;
+// pass 0, 0 for the ideal (noise-free) reading. Outside a measurement only the selected field is reported.
+//
+//	ρ_true = ρ(T,0)·(1+k·H²)  →  U = I·ρ_true·L/A  →  U_meas = U·(1+σ_rel·z1) + σ_abs·z2 (clipped at 0)
+//	R = U_meas / I            →  ρ = R·A/L
+func schMeasure(curve int, tK, fieldH float64, live bool, z1, z2 float64) SchubnikovMeasurement {
+	m := SchubnikovMeasurement{FieldH: fieldH}
+	if !live {
+		return m
+	}
+	spec := schCurveSpecs[curve]
+	i := schSampleCurrentMA
+	ideal := schVoltageFromResistance(schResistanceFromRho(schRhoModel(curve, tK, fieldH)), i)
+	// A nanovoltmeter reading of a passive sample cannot be negative.
+	u := math.Max(0, ideal*(1+schNoiseRelSigma*z1)+spec.NoiseAbsMV*z2)
+	r := schResistanceFromVoltage(u, i)
+
+	m.CurrentI = i
+	m.VoltageU = u
+	m.ResistanceR = r
+	m.ResistivityRho = schResistivityFromResistance(r)
+	return m
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -257,17 +267,19 @@ type SchubnikovSession struct {
 
 	pending []SchubnikovCommand // commands received since the last tick, applied in arrival order
 
-	phase     SchubnikovPhase
-	curve     int
-	discrete  bool
-	startK    float64
-	rate      float64
-	solenoidA float64
+	phase    SchubnikovPhase
+	curve    int
+	discrete bool
+	fieldH   float64
 
 	tempK    float64
 	lowerT   float64
 	progress float64
 	elapsed  float64
+
+	nextPoint int                    // index of the next sweep point to emit (0 … schSweepPoints)
+	outbox    []SchubnikovSweepPoint // points emitted since the last frame (drained by Tick)
+	recorded  []SchubnikovSweepPoint // every point registered in the current sweep (the session buffer; cleared on reset)
 
 	ack   int64
 	dirty bool
@@ -275,19 +287,45 @@ type SchubnikovSession struct {
 
 func NewSchubnikovSession() *SchubnikovSession {
 	return &SchubnikovSession{
-		rng:   rand.New(rand.NewSource(time.Now().UnixNano())),
-		noisy: true,
-		phase: schPhaseIdle,
-		curve: schDefaultCurve,
-		rate:  schDefaultRate,
-		dirty: true,
+		rng:    rand.New(rand.NewSource(time.Now().UnixNano())),
+		noisy:  true,
+		phase:  schPhaseIdle,
+		curve:  schDefaultCurve,
+		fieldH: schFieldDefaultOe,
+		tempK:  schStartK,
+		dirty:  true,
 	}
 }
 
 func (s *SchubnikovSession) resetLocked() {
 	s.phase = schPhaseIdle
-	s.tempK = s.startK
+	s.tempK = schStartK
 	s.lowerT, s.progress, s.elapsed = 0, 0, 0
+	s.nextPoint = 0
+	s.outbox = nil
+	s.recorded = nil
+}
+
+// emitDueLocked registers every sweep point whose grid temperature has been reached, in index order: the point is
+// computed server-side (ρ → R → U → noise → R, ρ), appended to the session buffer `recorded` and queued in `outbox`
+// for the client. Each point gets its own noise draw, so the table is a faithful "measurement", not the model curve.
+// The client keeps the continuous curve hidden until all schSweepPoints points have been registered.
+func (s *SchubnikovSession) emitDueLocked() {
+	for s.nextPoint < schSweepPoints && s.tempK >= schGridTemp(s.nextPoint)-1e-9 {
+		i := s.nextPoint
+		s.nextPoint++
+		t := schGridTemp(i)
+		m := schMeasure(s.curve, t, s.fieldH, true, s.gauss(), s.gauss())
+		p := SchubnikovSweepPoint{
+			Index:                 i,
+			Curve:                 s.curve,
+			TemperatureK:          t,
+			IsSuperconducting:     false, // the empirical models have no superconducting transition
+			SchubnikovMeasurement: m,
+		}
+		s.outbox = append(s.outbox, p)
+		s.recorded = append(s.recorded, p)
+	}
 }
 
 func (s *SchubnikovSession) canSwitchCurveLocked() bool {
@@ -338,23 +376,14 @@ func (s *SchubnikovSession) applyLocked(c SchubnikovCommand) {
 			s.resetLocked()
 		}
 
-	case schCmdSetUnitMode:
+	case schCmdSetField:
 		var p struct {
-			UnitMode string `json:"unitMode"`
+			FieldH *float64 `json:"fieldH"`
 		}
-		if json.Unmarshal(c.Payload, &p) == nil && s.canSwitchCurveLocked() {
-			if id, ok := schLegacyUnitToCurve(p.UnitMode); ok {
-				s.curve = id
-				s.resetLocked()
+		if json.Unmarshal(c.Payload, &p) == nil && p.FieldH != nil {
+			if h, ok := schNormalizeField(*p.FieldH); ok {
+				s.fieldH = h
 			}
-		}
-
-	case schCmdSetCurrent:
-		var p struct {
-			CurrentA float64 `json:"currentA"`
-		}
-		if json.Unmarshal(c.Payload, &p) == nil {
-			s.solenoidA = clamp(p.CurrentA, 0, schMaxSolenoidA)
 		}
 
 	case schCmdStartSweep:
@@ -364,13 +393,13 @@ func (s *SchubnikovSession) applyLocked(c SchubnikovCommand) {
 		}
 		if schValidCurve(p.Curve) {
 			s.curve = p.Curve
-		} else if id, ok := schLegacyUnitToCurve(p.UnitMode); ok {
-			s.curve = id
 		}
-		s.startK = clamp(p.StartK, 0, schMaxStartK)
-		s.rate = clamp(p.RateKPerS, schMinRate, schMaxRate)
+		if p.FieldH != nil {
+			if h, ok := schNormalizeField(*p.FieldH); ok {
+				s.fieldH = h
+			}
+		}
 		s.discrete = p.Mode == schModeDiscrete
-		s.solenoidA = clamp(p.SolenoidCurrentA, 0, schMaxSolenoidA)
 		s.resetLocked()
 		s.phase = schPhaseLowering
 
@@ -382,13 +411,16 @@ func (s *SchubnikovSession) applyLocked(c SchubnikovCommand) {
 	}
 }
 
+// advanceDiscreteLocked moves a discrete sweep to the next grid point (+3.03 K) and emits it.
 func (s *SchubnikovSession) advanceDiscreteLocked() {
 	if s.phase != schPhaseMeasuring || !s.discrete {
 		return
 	}
-	next := (math.Floor(s.tempK/schGridStepK+schGridNodeEps) + 1) * schGridStepK
-	s.tempK = math.Min(schTMaxK, next)
-	if s.tempK >= schTMaxK {
+	if s.nextPoint < schSweepPoints {
+		s.tempK = schGridTemp(s.nextPoint)
+		s.emitDueLocked()
+	}
+	if s.nextPoint >= schSweepPoints {
 		s.phase = schPhaseCompleted
 	}
 }
@@ -401,14 +433,16 @@ func (s *SchubnikovSession) advanceLocked(dt float64) bool {
 		s.progress = math.Min(1, s.lowerT/schLowerDurationS)
 		if s.progress >= 1 {
 			s.phase = schPhaseMeasuring
-			s.tempK = s.startK
+			s.tempK = schStartK
+			s.emitDueLocked() // point 0 (T = 0 K) is taken the moment the measurement starts
 		}
 		return true
 
 	case s.phase == schPhaseMeasuring && !s.discrete:
 		s.elapsed += dt
-		s.tempK = math.Min(schTMaxK, s.tempK+s.rate*dt)
-		if s.tempK >= schTMaxK {
+		s.tempK = math.Min(schTMaxK, s.tempK+schSweepRateKPerS*dt)
+		s.emitDueLocked()
+		if s.nextPoint >= schSweepPoints {
 			s.phase = schPhaseCompleted
 		}
 		return true
@@ -427,13 +461,23 @@ func (s *SchubnikovSession) Tick(dt float64) (SchubnikovFrame, bool) {
 		return SchubnikovFrame{}, false
 	}
 	s.dirty = false
-	return s.frameLocked(), true
+	f := s.frameLocked()
+	// Only Tick hands out the outbox (Snapshot must not consume one-shot points).
+	f.Points, s.outbox = s.outbox, nil
+	return f, true
 }
 
 func (s *SchubnikovSession) Snapshot() SchubnikovFrame {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.frameLocked()
+}
+
+// RecordedPoints returns a copy of every point registered so far in the current sweep (the session buffer).
+func (s *SchubnikovSession) RecordedPoints() []SchubnikovSweepPoint {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]SchubnikovSweepPoint(nil), s.recorded...)
 }
 
 func (s *SchubnikovSession) gauss() float64 {
@@ -443,29 +487,28 @@ func (s *SchubnikovSession) gauss() float64 {
 	return s.rng.NormFloat64()
 }
 
+// frameLocked builds the telemetry payload of the current tick / snapshot: the physical state plus the full
+// I, H, U(H), R(H), ρ(H) row that the client logs when the user records a point.
 func (s *SchubnikovSession) frameLocked() SchubnikovFrame {
-	spec := schCurveSpecs[s.curve]
 	live := s.phase == schPhaseMeasuring || s.phase == schPhaseCompleted
+
+	var z1, z2 float64
+	if live {
+		z1, z2 = s.gauss(), s.gauss()
+	}
+
 	f := SchubnikovFrame{
 		Phase:             s.phase,
 		Curve:             s.curve,
-		Unit:              spec.Unit,
-		YMax:              schYMax[s.curve],
 		Timestamp:         s.elapsed,
 		LowerProgress:     s.progress,
 		TemperatureK:      s.tempK,
-		IsSuperconducting: true,
-		SolenoidCurrentA:  s.solenoidA,
+		IsSuperconducting: false,
+		Registered:        s.nextPoint,
+		TotalPoints:       schSweepPoints,
 		Ack:               s.ack,
 	}
-	if live {
-		rho := schRhoAt(s.curve, s.tempK)
-		ideal := schVoltageFromRho(s.curve, rho, schSampleCurrentMA)
-		f.Rho = rho
-		f.CurrentMA = schSampleCurrentMA
-		f.VoltageUxV = ideal*(1+schNoiseRelSigma*s.gauss()) + spec.NoiseAbsV*s.gauss()
-		f.IsSuperconducting = s.tempK < spec.TcK
-	}
+	f.SchubnikovMeasurement = schMeasure(s.curve, s.tempK, s.fieldH, live, z1, z2)
 	return f
 }
 
