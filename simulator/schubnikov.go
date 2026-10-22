@@ -45,6 +45,7 @@ const (
 	schFieldStepOe         = 1.0
 	schFieldDefaultOe      = schFieldMinOe
 	schMagnetoCoeffPerOe2  = 2e-4
+	schSolenoidOePerAmp    = 1330.0
 	schSampleCurrentMA     = 10.0
 	schProbeSpacingCm      = 0.34
 	schCrossSectionCm2     = 0.6 * 0.4
@@ -80,11 +81,11 @@ var schCurveSpecs = [schCurveCount + 1]schCurveSpec{
 	1: {TpK: 92, Rho2: 0.002127, C: 0.004041, EaEV: 0.03076, NoiseAbsMV: 2e-5},
 	2: {TpK: 82, Rho2: 0.003718, C: 0.00563, EaEV: 0.02821, NoiseAbsMV: 2e-5},
 	3: {TpK: 72, Rho2: 0.006752, C: 0.008536, EaEV: 0.02508, NoiseAbsMV: 2e-5},
-	4: {TpK: 65, Rho2: 0.01183, C: 0.01583, EaEV: 0.02175, NoiseAbsMV: 2e-5}, 
-	5: {TpK: 48, Rho2: 0.04557, C: 0.039, EaEV: 0.01666, NoiseAbsMV: 2e-5},     
-	6: {TpK: 38, Rho2: 0.1316, C: 0.09702, EaEV: 0.01291, NoiseAbsMV: 2e-5},   
-	7: {TpK: 28, Rho2: 0.8036, C: 0.2888, EaEV: 0.01051, NoiseAbsMV: 2e-5},    
-	8: {TpK: 0, TCutK: 15, C: 1.65, EaEV: 0.004768, NoiseAbsMV: 2e-5},          
+	4: {TpK: 65, Rho2: 0.01183, C: 0.01583, EaEV: 0.02175, NoiseAbsMV: 2e-5},
+	5: {TpK: 48, Rho2: 0.04557, C: 0.039, EaEV: 0.01666, NoiseAbsMV: 2e-5},
+	6: {TpK: 38, Rho2: 0.1316, C: 0.09702, EaEV: 0.01291, NoiseAbsMV: 2e-5},
+	7: {TpK: 28, Rho2: 0.8036, C: 0.2888, EaEV: 0.01051, NoiseAbsMV: 2e-5},
+	8: {TpK: 0, TCutK: 15, C: 1.65, EaEV: 0.004768, NoiseAbsMV: 2e-5},
 }
 
 func schGridTemp(i int) float64 {
@@ -102,6 +103,23 @@ func schNormalizeField(h float64) (float64, bool) {
 	steps := math.Round((h - schFieldMinOe) / schFieldStepOe)
 	return schClamp(schFieldMinOe+steps*schFieldStepOe, schFieldMinOe, schFieldMaxOe), true
 }
+
+func schCurveForField(h float64) int {
+	c := int(math.Round((h-schFieldMinOe)/schFieldStepOe)) + 1
+	if c < 1 {
+		return 1
+	}
+	if c > schCurveCount {
+		return schCurveCount
+	}
+	return c
+}
+
+func schFieldForCurve(id int) float64 {
+	return schFieldMinOe + float64(id-1)*schFieldStepOe
+}
+
+func schSolenoidCurrentA(h float64) float64 { return h / schSolenoidOePerAmp }
 
 func schMagnetoFactor(h float64) float64 { return 1 + schMagnetoCoeffPerOe2*h*h }
 
@@ -174,11 +192,11 @@ type SchubnikovStartPayload struct {
 }
 
 type SchubnikovMeasurement struct {
-	CurrentI       float64 `json:"currentI"`     
-	FieldH         float64 `json:"fieldH"`       
-	VoltageU       float64 `json:"voltageU"`     
-	ResistanceR    float64 `json:"resistanceR"`    
-	ResistivityRho float64 `json:"resistivityRho"` 
+	CurrentI       float64 `json:"currentI"`
+	FieldH         float64 `json:"fieldH"`
+	VoltageU       float64 `json:"voltageU"`
+	ResistanceR    float64 `json:"resistanceR"`
+	ResistivityRho float64 `json:"resistivityRho"`
 }
 
 type SchubnikovSweepPoint struct {
@@ -196,11 +214,12 @@ type SchubnikovFrame struct {
 	LowerProgress     float64         `json:"lowerProgress"`
 	TemperatureK      float64         `json:"temperatureK"`
 	IsSuperconducting bool            `json:"isSuperconducting"`
+	SolenoidCurrentA  float64         `json:"solenoidCurrentA"`
 	SchubnikovMeasurement
-	Points []SchubnikovSweepPoint `json:"points,omitempty"`
-	Registered  int   `json:"registered"`
-	TotalPoints int   `json:"totalPoints"`
-	Ack         int64 `json:"ack"`
+	Points      []SchubnikovSweepPoint `json:"points,omitempty"`
+	Registered  int                    `json:"registered"`
+	TotalPoints int                    `json:"totalPoints"`
+	Ack         int64                  `json:"ack"`
 }
 
 func schMeasure(curve int, tK, fieldH float64, live bool, z1, z2 float64) SchubnikovMeasurement {
@@ -226,7 +245,7 @@ type SchubnikovSession struct {
 	rng   *rand.Rand
 	noisy bool
 
-	pending []SchubnikovCommand
+	pending  []SchubnikovCommand
 	phase    SchubnikovPhase
 	curve    int
 	discrete bool
@@ -237,8 +256,8 @@ type SchubnikovSession struct {
 	progress float64
 	elapsed  float64
 
-	nextPoint int                   
-	outbox    []SchubnikovSweepPoint 
+	nextPoint int
+	outbox    []SchubnikovSweepPoint
 	recorded  []SchubnikovSweepPoint
 
 	ack   int64
@@ -288,6 +307,16 @@ func (s *SchubnikovSession) canSwitchCurveLocked() bool {
 	return s.phase == schPhaseIdle || s.phase == schPhaseCompleted
 }
 
+func (s *SchubnikovSession) setFieldLocked(h float64) {
+	curve := schCurveForField(h)
+	changed := curve != s.curve || h != s.fieldH
+	s.curve = curve
+	s.fieldH = h
+	if changed {
+		s.resetLocked()
+	}
+}
+
 func (s *SchubnikovSession) Enqueue(c SchubnikovCommand) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -327,6 +356,7 @@ func (s *SchubnikovSession) applyLocked(c SchubnikovCommand) {
 		}
 		if json.Unmarshal(c.Payload, &p) == nil && schValidCurve(p.Curve) && s.canSwitchCurveLocked() {
 			s.curve = p.Curve
+			s.fieldH = schFieldForCurve(p.Curve)
 			s.resetLocked()
 		}
 
@@ -334,9 +364,9 @@ func (s *SchubnikovSession) applyLocked(c SchubnikovCommand) {
 		var p struct {
 			FieldH *float64 `json:"fieldH"`
 		}
-		if json.Unmarshal(c.Payload, &p) == nil && p.FieldH != nil {
+		if json.Unmarshal(c.Payload, &p) == nil && p.FieldH != nil && s.canSwitchCurveLocked() {
 			if h, ok := schNormalizeField(*p.FieldH); ok {
-				s.fieldH = h
+				s.setFieldLocked(h)
 			}
 		}
 
@@ -345,13 +375,17 @@ func (s *SchubnikovSession) applyLocked(c SchubnikovCommand) {
 		if s.phase != schPhaseIdle || json.Unmarshal(c.Payload, &p) != nil {
 			return
 		}
-		if schValidCurve(p.Curve) {
-			s.curve = p.Curve
-		}
+		fieldApplied := false
 		if p.FieldH != nil {
 			if h, ok := schNormalizeField(*p.FieldH); ok {
 				s.fieldH = h
+				s.curve = schCurveForField(h)
+				fieldApplied = true
 			}
+		}
+		if !fieldApplied && schValidCurve(p.Curve) {
+			s.curve = p.Curve
+			s.fieldH = schFieldForCurve(p.Curve)
 		}
 		s.discrete = p.Mode == schModeDiscrete
 		s.resetLocked()
@@ -452,6 +486,7 @@ func (s *SchubnikovSession) frameLocked() SchubnikovFrame {
 		LowerProgress:     s.progress,
 		TemperatureK:      s.tempK,
 		IsSuperconducting: false,
+		SolenoidCurrentA:  schSolenoidCurrentA(s.fieldH),
 		Registered:        s.nextPoint,
 		TotalPoints:       schSweepPoints,
 		Ack:               s.ack,

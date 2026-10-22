@@ -35,9 +35,6 @@ type eventDrainer interface {
 	DrainEvents() []any
 }
 
-// commandFlusher is implemented by simulators that queue inbound commands internally
-// (e.g. SchubnikovSimulator). Flushing applies them immediately so the client gets the
-// acknowledgement and new state without waiting for the next 60 Hz tick.
 type commandFlusher interface {
 	FlushCommands() (any, bool)
 }
@@ -203,7 +200,6 @@ func writeJSON(conn *websocket.Conn, v any) error {
 }
 
 func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) {
-	// a malformed command must never take the whole server down
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("recovered from panic while handling message: %v", r)
@@ -235,8 +231,6 @@ func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) {
 	sim.HandleMessage(msgType, raw)
 }
 
-// readPump is the only reader of the socket. It hands raw frames to the dispatcher loop over a
-// buffered channel, so a slow simulation tick never blocks the network read.
 func readPump(conn *websocket.Conn, msgCh chan<- json.RawMessage, errCh chan<- error, done <-chan struct{}) {
 	for {
 		_, data, err := conn.ReadMessage()
