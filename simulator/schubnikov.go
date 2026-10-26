@@ -41,7 +41,7 @@ const (
 	schSweepRateKPerS      = 10.0
 	schLowerDurationS      = 6.0
 	schFieldMinOe          = 7.0
-	schFieldMaxOe          = 15.0
+	schFieldMaxOe          = 14.0
 	schFieldStepOe         = 1.0
 	schFieldDefaultOe      = schFieldMinOe
 	schMagnetoCoeffPerOe2  = 2e-4
@@ -209,6 +209,7 @@ type SchubnikovSweepPoint struct {
 
 type SchubnikovFrame struct {
 	Phase             SchubnikovPhase `json:"phase"`
+	Mode              string          `json:"mode"`
 	Curve             int             `json:"curve"`
 	Timestamp         float64         `json:"timestamp"`
 	LowerProgress     float64         `json:"lowerProgress"`
@@ -479,8 +480,14 @@ func (s *SchubnikovSession) frameLocked() SchubnikovFrame {
 		z1, z2 = s.gauss(), s.gauss()
 	}
 
+	mode := schModeContinuous
+	if s.discrete {
+		mode = schModeDiscrete
+	}
+
 	f := SchubnikovFrame{
 		Phase:             s.phase,
+		Mode:              mode,
 		Curve:             s.curve,
 		Timestamp:         s.elapsed,
 		LowerProgress:     s.progress,

@@ -16,6 +16,8 @@ const (
 	frameHz  = 60
 	dtFrameS = 1.0 / frameHz
 
+	maxFrameDtS = 0.25
+
 	writeWait        = 10 * time.Second
 	pongWait         = 60 * time.Second
 	pingPeriod       = (pongWait * 9) / 10
@@ -110,6 +112,7 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 
 	ticker := time.NewTicker(time.Second / frameHz)
 	defer ticker.Stop()
+	lastTick := time.Now()
 
 	pinger := time.NewTicker(pingPeriod)
 	defer pinger.Stop()
@@ -130,7 +133,16 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 		case <-ticker.C:
 			drainInbound(sim, msgCh)
 
-			frame, send := sim.Tick(dtFrameS)
+			now := time.Now()
+			dt := now.Sub(lastTick).Seconds()
+			lastTick = now
+			if dt <= 0 {
+				dt = dtFrameS
+			} else if dt > maxFrameDtS {
+				dt = maxFrameDtS
+			}
+
+			frame, send := sim.Tick(dt)
 			if send {
 				if err := writeJSON(conn, frame); err != nil {
 					return
