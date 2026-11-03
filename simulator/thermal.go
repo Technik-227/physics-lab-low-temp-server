@@ -3,183 +3,250 @@ package simulator
 import (
 	"encoding/json"
 	"math"
-	"math/rand"
 	"strconv"
 	"strings"
-	"time"
 )
 
+// =============================================================================
+//  Lab: "Thermal Conductivity of Lead in the Normal and Superconducting States"
+//  Route: /ws/thermal   (see main.go)
+//
+//  Wire protocol (identical to /ws/schubnikov):
+//    client -> server : {"type":"CMD_*","payload":{...},"seq":N}
+//    server -> client : {"type":"STATE","payload":{ ...frame..., "ack":N }}
+//
+//  Commands: CMD_SET_FIELD {fieldH} | CMD_SET_CURVE {curve} |
+//            CMD_START_SWEEP {curve,mode,fieldH} | CMD_STEP | CMD_STOP | CMD_RESET |
+//            CMD_GET_CURVE {temperatures?}   (reference dataset, instructor tooling)
+//
+//  Physics
+//    lambda = lambda_e + lambda_p.  The measured lambda(T) is served from the
+//    benchmark dataset (blue = superconducting, orange = normal / field-induced
+//    normal state).  Normal state: lambda_e = L0*T/rho (Wiedemann-Franz).
+//    Superconducting state: lambda_e is reduced by the Geilikman-Kresin factor
+//    lambda_es/lambda_en = F(T/Tc); the remainder is the phonon channel.
+//    State selection:  SC  <=>  T < Tc  and  H < Hc(T) = Hc0 (1 - (T/Tc)^2).
+//
+//  Measurement model (what a student reads off the instruments):
+//    P  = U*I    gradient-heater power
+//    dT = U_tc / S_tc   differential thermocouple (S_tc = 12 uV/K)
+//    lambda = P*l / (dT*S),  S = pi d^2/4,  d = 4.35 mm,  l = 50 mm
+// =============================================================================
+
 const (
-	thermalCmdSetBaseTemp        = "SET_BASE_TEMP"
-	thermalCmdSetGradientHeater  = "SET_GRADIENT_HEATER"
-	thermalCmdSetBreakawayHeater = "SET_BREAKAWAY_HEATER"
-	thermalCmdSetSolenoidCurrent = "SET_SOLENOID_CURRENT"
-	thermalCmdSetSample          = "SET_SAMPLE"
-	thermalCmdStartSweep         = "START_SWEEP"
-	thermalCmdStop               = "STOP"
-	thermalCmdReset              = "RESET"
-	thermalCmdSyncState          = "SYNC_STATE"
-	thermalCmdRecordPoint        = "RECORD_POINT"
-	thermalCmdGetCurve           = "GET_CURVE"
-)
+	pbTcK = 7.2 // Pb transition temperature, K
 
-const EvtArrayBuffer = "ARRAY_BUFFER"
-
-const (
-	thermalMinK = 0.0
-	thermalMaxK = 300.0
-
-	thermalTauS = 3.5
-
-	gradientKPerMW  = 0.06
-	breakawayKPerMW = 0.11
-	solenoidKPerA2  = 0.004
-
-	thermalNoiseFraction = 0.003
-
-	defaultSweepFromK  = 0.0
-	defaultSweepToK    = 297.0
-	defaultSweepStepK  = 3.0
-	defaultSweepDwellS = 0.15
-
+	hc0Oe               = 306.0 // thermodynamic critical field at T = 0, Oe
+	solenoidOePerAmp    = 650.0 // solenoid constant, Oe/A
 	maxSolenoidCurrentA = 1.0
 
-	solenoidOePerAmp = 650.0
-	hc0Oe            = 306.0
+	rodDiameterM = 0.00435 // rod diameter, m
+	tapGapM      = 0.05    // distance between thermocouple taps, m
 
-	rodDiameterM = 0.00435
-	tapGapM      = 0.05
+	lorenzNumber              = 2.445e-8 // W*Ohm/K^2
+	scGapRatio                = 2.15     // Delta(0)/(k_B Tc) for Pb
+	thermocoupleSeebeckUVPerK = 12.0     // uV/K
+	heaterResistanceOhm       = 120.0
+	telemetryTickDivisor      = 3 // 60 Hz tick -> 20 Hz telemetry
 
-	thermometerBaseCurrentUA  = 10.0
-	thermocoupleSeebeckUVPerK = 16.0
+	pbDatasetPoints = 100
+	pbDatasetStepK  = 0.1
 
-	telemetryTickDivisor = 3
-
-	sweepEpsK         = 1e-9
-	thermometerFloorK = 0.8
-)
-const (
-	heaterResistanceOhm   = 120.0
-	heaterPowerPerKW      = 1.5e-5
-	heaterMinActivePowerW = 5e-5
-	breakawayTempK        = 80.0
-	breakawayPowerW       = 5e-4
-	gradientTempMinK      = breakawayTempK
-	gradientTempMaxK      = 300.0
-	maxGradientPowerW     = heaterPowerPerKW * (gradientTempMaxK - breakawayTempK)
-)
-
-const (
-	lorenzNumber     = 2.44e-8
-	lambdaPhMax      = 8.0
-	lambdaPhHalfK    = 50.0
-	scGapRatio       = 1.764
-	lambdaFloorK     = 1.0
-	rhoComplianceOhm = 100.0
+	pbBathK           = 4.2 // helium bath, K
+	pbSweepStartK     = 1.0 // lowest reachable (sorption pump), K
+	pbSweepEndK       = 9.9
+	pbSweepStepK      = 0.1
+	pbSweepPoints     = 90 // 1.0 ... 9.9 K in 0.1 K steps
+	pbSweepRateKPerS  = 0.5
+	pbCooldownS       = 3.0
+	pbBreakawayBaseW  = 1.0e-3
+	pbBreakawayWPerK  = 2.0e-3
+	pbDeltaFracMin    = 0.03 // dT / T window used by the (virtual) operator
+	pbDeltaFracSpan   = 0.04
+	pbThermometerOhm0 = 100.0
+	pbThermometerK    = 2000.0
+	pbEps             = 1e-9
+	pbMaxCurveXs      = 2000
 )
 
 const (
-	curvePointCount = 100
-	curveMinK       = 0.0
-	curveStepK      = 3.0
-	curveMaxK       = 300.0
+	pbPhaseIdle      = "IDLE"
+	pbPhaseCooling   = "COOLING"
+	pbPhaseMeasuring = "MEASURING"
+	pbPhaseCompleted = "COMPLETED"
+
+	pbModeContinuous = "continuous"
+	pbModeDiscrete   = "discrete"
+
+	pbEvtState         = "STATE"
+	pbEvtSweepComplete = "SWEEP_COMPLETE"
+	pbEvtCurveData     = "CURVE_DATA"
 )
 
-var (
-	sampleAreaM2     = math.Pi * math.Pow(rodDiameterM/2, 2)
-	geometryFactorCm = (sampleAreaM2 * 1e4) / (tapGapM * 100)
-)
+var sampleAreaM2 = math.Pi * math.Pow(rodDiameterM/2, 2)
 
-type SampleConfig struct {
-	ID     int
-	Name   string
-	Tc0K   float64
-	Rho0   float64
-	A      float64
-	B      float64
-	T0     float64
-	WidthK float64
-}
+// pbFieldOptions are the discrete solenoid settings (Oe); index+1 is the curve id.
+var pbFieldOptions = [...]float64{0, 200, 240, 270, 300, 350}
 
-var sampleConfigs = [...]SampleConfig{
-	{1, "Curve 1 (Metallic, Tc=90K)", 90.0, 5.0, 0.10, 0.0, 1.0, 2.0},
-	{2, "Curve 2 (Mild upturn, Tc=72K)", 72.0, 10.0, 0.12, 15.0, 45.0, 2.0},
-	{3, "Curve 3 (Small peak, Tc=58K)", 58.0, 15.0, 0.14, 45.0, 35.0, 2.0},
-	{4, "Curve 4 (Peak ~50 mOhm*cm)", 46.0, 20.0, 0.16, 120.0, 28.0, 2.0},
-	{5, "Curve 5 (Peak ~100 mOhm*cm)", 35.0, 25.0, 0.18, 320.0, 22.0, 2.0},
-	{6, "Curve 6 (Peak ~200 mOhm*cm)", 26.0, 30.0, 0.20, 950.0, 17.5, 2.0},
-	{7, "Curve 7 (Peak ~600 mOhm*cm)", 17.0, 35.0, 0.22, 2800.0, 14.5, 1.8},
-	{8, "Curve 8 (Strongly Insulating)", 0.0, 40.0, 0.24, 6500.0, 12.0, 2.0},
-}
-
-func sampleAt(index int) SampleConfig {
-	if index < 0 || index >= len(sampleConfigs) {
-		return sampleConfigs[0]
+func pbClamp(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
 	}
-	return sampleConfigs[index]
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
-func smoothstep(t float64) float64 {
-	c := clamp(t, 0, 1)
-	return c * c * (3 - 2*c)
+func pbCurveForField(h float64) int {
+	best, bd := 0, math.Inf(1)
+	for i, f := range pbFieldOptions {
+		if d := math.Abs(f - h); d < bd {
+			best, bd = i, d
+		}
+	}
+	return best + 1
 }
 
-func fieldScale(fieldOe float64) float64 {
-	h := math.Max(0, fieldOe)
-	if h >= hc0Oe {
+func pbFieldForCurve(curve int) float64 {
+	if curve < 1 || curve > len(pbFieldOptions) {
+		return pbFieldOptions[0]
+	}
+	return pbFieldOptions[curve-1]
+}
+
+// pbGridK returns the i-th sweep temperature (exactly on the dataset knots).
+func pbGridK(i int) float64 { return float64(10+i) / 10.0 }
+
+// ---------------------------------------------------------------------------
+//  Benchmark dataset  (T = 0.0 ... 9.9 K, 0.1 K step; W/(m*K))
+// ---------------------------------------------------------------------------
+
+var pbLambdaSCTable = [pbDatasetPoints]float64{
+	0.00, 6.54, 13.08, 19.60, 26.10, 32.54, 38.91, 45.18, 51.34, 57.36,
+	63.22, 68.89, 74.37, 79.62, 84.63, 89.38, 93.85, 98.02, 101.88, 105.41,
+	108.60, 111.43, 113.89, 115.97, 117.65, 118.94, 119.82, 120.29, 120.34, 119.97,
+	119.18, 117.96, 116.33, 114.28, 111.82, 108.96, 105.71, 102.08, 98.09, 93.74,
+	89.06, 84.07, 78.78, 73.23, 67.43, 61.40, 62.00, 59.39, 56.90, 54.54,
+	52.30, 50.17, 48.14, 46.22, 44.40, 42.67, 41.03, 39.47, 37.99, 36.59,
+	35.26, 34.00, 32.80, 31.66, 30.58, 29.56, 28.58, 27.66, 26.78, 25.95,
+	25.16, 24.41, 23.70, 23.03, 22.39, 21.78, 21.21, 20.66, 20.15, 19.66,
+	19.20, 18.76, 18.34, 17.95, 17.58, 17.22, 16.89, 16.57, 16.27, 15.98,
+	15.71, 15.45, 15.21, 14.98, 14.76, 14.55, 14.35, 14.16, 13.98, 13.81,
+}
+
+var pbLambdaNTable = [pbDatasetPoints]float64{
+	0.00, 0.01, 0.02, 0.05, 0.09, 0.16, 0.25, 0.37, 0.52, 0.72,
+	0.95, 1.23, 1.57, 1.96, 2.41, 2.94, 3.53, 4.21, 4.96, 5.80,
+	6.73, 7.75, 8.87, 10.09, 11.42, 12.85, 14.40, 16.06, 17.84, 19.74,
+	21.76, 23.90, 26.17, 28.56, 31.08, 33.72, 36.49, 39.38, 42.41, 45.56,
+	48.84, 52.25, 55.79, 59.46, 63.25, 67.18, 62.00, 59.39, 56.90, 54.54,
+	52.30, 50.17, 48.14, 46.22, 44.40, 42.67, 41.03, 39.47, 37.99, 36.59,
+	35.26, 34.00, 32.80, 31.66, 30.58, 29.56, 28.58, 27.66, 26.78, 25.95,
+	25.16, 24.41, 23.70, 23.03, 22.39, 21.78, 21.21, 20.66, 20.15, 19.66,
+	19.20, 18.76, 18.34, 17.95, 17.58, 17.22, 16.89, 16.57, 16.27, 15.98,
+	15.71, 15.45, 15.21, 14.98, 14.76, 14.55, 14.35, 14.16, 13.98, 13.81,
+}
+
+// pbSlopes holds the monotone-cubic (Fritsch-Carlson / PCHIP) node slopes.
+type pbSlopes [pbDatasetPoints]float64
+
+var pbSlopesSC, pbSlopesN pbSlopes
+
+func init() {
+	pbSlopesSC = pbBuildSlopes(&pbLambdaSCTable)
+	pbSlopesN = pbBuildSlopes(&pbLambdaNTable)
+}
+
+func pbSign(v float64) float64 {
+	switch {
+	case v > 0:
+		return 1
+	case v < 0:
+		return -1
+	}
+	return 0
+}
+
+func pbBuildSlopes(y *[pbDatasetPoints]float64) pbSlopes {
+	var d pbSlopes
+	const n = pbDatasetPoints
+	var m [n - 1]float64
+	for i := 0; i < n-1; i++ {
+		m[i] = (y[i+1] - y[i]) / pbDatasetStepK
+	}
+	for i := 1; i < n-1; i++ {
+		if m[i-1]*m[i] <= 0 {
+			d[i] = 0
+		} else {
+			d[i] = 2 * m[i-1] * m[i] / (m[i-1] + m[i])
+		}
+	}
+	end := func(m0, m1 float64) float64 {
+		t := (3*m0 - m1) / 2
+		if pbSign(t) != pbSign(m0) {
+			return 0
+		}
+		if pbSign(m0) != pbSign(m1) && math.Abs(t) > 3*math.Abs(m0) {
+			return 3 * m0
+		}
+		return t
+	}
+	d[0] = end(m[0], m[1])
+	d[n-1] = end(m[n-2], m[n-3])
+	return d
+}
+
+// pbInterp evaluates a dataset column at temperature tK (clamped to the table).
+// At a knot the tabulated value is returned exactly.
+func pbInterp(y *[pbDatasetPoints]float64, d *pbSlopes, tK float64) float64 {
+	x := pbClamp(tK, 0, float64(pbDatasetPoints-1)*pbDatasetStepK) / pbDatasetStepK
+	i := int(math.Floor(x + pbEps))
+	if i >= pbDatasetPoints-1 {
+		return y[pbDatasetPoints-1]
+	}
+	t := x - float64(i)
+	if t < pbEps {
+		return y[i]
+	}
+	h := pbDatasetStepK
+	t2, t3 := t*t, t*t*t
+	h00 := 2*t3 - 3*t2 + 1
+	h10 := t3 - 2*t2 + t
+	h01 := -2*t3 + 3*t2
+	h11 := t3 - t2
+	return h00*y[i] + h10*h*d[i] + h01*y[i+1] + h11*h*d[i+1]
+}
+
+func pbLambdaSC(tK float64) float64 { return pbInterp(&pbLambdaSCTable, &pbSlopesSC, tK) }
+func pbLambdaN(tK float64) float64  { return pbInterp(&pbLambdaNTable, &pbSlopesN, tK) }
+
+// ---------------------------------------------------------------------------
+//  Superconducting / normal state
+// ---------------------------------------------------------------------------
+
+func pbCriticalFieldOe(tK float64) float64 {
+	if tK >= pbTcK {
 		return 0
 	}
-	return math.Sqrt(1 - h/hc0Oe)
+	r := math.Max(0, tK) / pbTcK
+	return hc0Oe * (1 - r*r)
 }
 
-func zeroResistanceK(fieldOe float64, s SampleConfig) float64 { return s.Tc0K * fieldScale(fieldOe) }
-
-func isSuperconductingFor(fieldOe, tK float64, s SampleConfig) bool {
-	tc := zeroResistanceK(fieldOe, s)
-	return tc > 0 && tK < tc
+func pbIsSuperconducting(tK, fieldOe float64) bool {
+	return tK < pbTcK && fieldOe < pbCriticalFieldOe(tK)
 }
 
-func criticalFieldOeFor(tK float64, s SampleConfig) float64 {
-	if !(s.Tc0K > 0) || !(tK < s.Tc0K) {
-		return 0
+func stateLabel(sc bool) string {
+	if sc {
+		return "SC"
 	}
-	r := math.Max(0, tK) / s.Tc0K
-	return math.Max(0, hc0Oe*(1-r*r))
+	return "N"
 }
 
-func normalResistivityMOhmCm(tK float64, s SampleConfig) float64 {
-	t := math.Max(tK, 0)
-	loc := 0.0
-	if s.B > 0 && s.T0 > 0 {
-		loc = s.B * math.Exp(-t/s.T0)
-	}
-	return s.Rho0 + s.A*t + loc
-}
-
-func normalResistivityOhmCm(tK float64, s SampleConfig) float64 {
-	return normalResistivityMOhmCm(tK, s) * 1e-3
-}
-
-func transitionSwitch(tK, tcK, widthK float64) float64 {
-	if tcK <= 0 {
-		return 1.0
-	}
-	w := math.Max(widthK, 0.1)
-	x := (tK - tcK) / w
-	if x >= 0 {
-		return 1.0 / (1.0 + math.Exp(-x))
-	}
-	e := math.Exp(x)
-	return e / (1.0 + e)
-}
-
-func sampleResistivityOhmCm(tK, fieldOe float64, s SampleConfig) float64 {
-	k := fieldScale(fieldOe)
-	tcEff := s.Tc0K * k
-	return transitionSwitch(tK, tcEff, s.WidthK*math.Max(k, 0.1)) * normalResistivityOhmCm(tK, s)
-}
-
-func resistanceFromResistivity(rhoOhmCm float64) float64 { return rhoOhmCm / geometryFactorCm }
+// ---------------------------------------------------------------------------
+//  Geilikman-Kresin electronic reduction  lambda_es / lambda_en
+// ---------------------------------------------------------------------------
 
 func fermiIntegral(x float64) float64 {
 	if x >= 1 {
@@ -219,6 +286,8 @@ func geilikmanKresinF(x float64) float64 {
 
 var gkF0 = math.Pi * math.Pi / 6
 
+// geilikmanKresinRatio returns lambda_ed^s / lambda_ed^n for a superconductor
+// at temperature tK (BCS gap interpolation Delta(T) = Delta0 tanh(1.82 (Tc/T-1)^0.51)).
 func geilikmanKresinRatio(tK, tcK float64) float64 {
 	if !(tcK > 0) || tK >= tcK {
 		return 1
@@ -226,40 +295,35 @@ func geilikmanKresinRatio(tK, tcK float64) float64 {
 	if !(tK > 0) {
 		return 0
 	}
-	gap := scGapRatio * tcK * math.Sqrt(math.Max(0, 1-tK/tcK))
+	gap := scGapRatio * tcK * math.Tanh(1.82*math.Pow(tcK/tK-1, 0.51))
 	x := gap / tK
 	if x > 45 {
 		return 0
 	}
-	return clamp(geilikmanKresinF(x)/gkF0, 0, 1)
+	return pbClamp(geilikmanKresinF(x)/gkF0, 0, 1)
 }
 
-func phononLambda(tK float64) float64 {
-	t := math.Max(0, tK)
-	return lambdaPhMax * t / (t + lambdaPhHalfK)
-}
-
-func electronicLambdaNormal(tK float64, s SampleConfig) float64 {
-	t := math.Max(0, tK)
-	rhoM := normalResistivityOhmCm(t, s) / 100
-	return lorenzNumber * t / rhoM
-}
-
-func thermalLambdaWmK(tK float64, sc bool, fieldOe float64, s SampleConfig) float64 {
-	t := math.Max(tK, lambdaFloorK)
-	e := electronicLambdaNormal(t, s)
+// pbComponents splits the dataset lambda into electronic and phonon channels.
+// Normal state: all of lambda_n is electronic (rhoEff = L0*T/lambda_n, W-F law).
+// Superconducting state: lambda_e = GK(T/Tc) * lambda_en, phonons carry the rest.
+func pbComponents(tK float64, sc bool) (le, lp, rhoEffOhmM float64) {
+	ln := pbLambdaN(tK)
+	total := ln
+	le = ln
 	if sc {
-		e *= geilikmanKresinRatio(t, zeroResistanceK(fieldOe, s))
+		total = pbLambdaSC(tK)
+		le = ln * geilikmanKresinRatio(tK, pbTcK)
 	}
-	return phononLambda(t) + e
+	lp = math.Max(0, total-le)
+	if ln > 0 {
+		rhoEffOhmM = lorenzNumber * tK / ln
+	}
+	return le, lp, rhoEffOhmM
 }
 
-func deltaTFor(powerW, lambda float64) float64 {
-	if !(powerW > 0) || !(lambda > 0) {
-		return 0
-	}
-	return (powerW * tapGapM) / (lambda * sampleAreaM2)
-}
+// ---------------------------------------------------------------------------
+//  Heaters / instruments
+// ---------------------------------------------------------------------------
 
 type heaterSupply struct {
 	VoltageV, CurrentA, PowerW float64
@@ -271,83 +335,478 @@ func supplyForPower(p float64) heaterSupply {
 	return heaterSupply{VoltageV: v, CurrentA: i, PowerW: v * i}
 }
 
-func gradientSupply(on bool, tempK float64) heaterSupply {
-	if !on {
-		return heaterSupply{}
+func deltaTFor(powerW, lambda float64) float64 {
+	if !(powerW > 0) || !(lambda > 0) {
+		return 0
 	}
-	drive := math.Max(0, tempK-breakawayTempK)
-	return supplyForPower(math.Max(heaterMinActivePowerW, heaterPowerPerKW*drive))
+	return (powerW * tapGapM) / (lambda * sampleAreaM2)
 }
 
-func breakawaySupply(on bool) heaterSupply {
-	if !on {
-		return heaterSupply{}
-	}
-	return supplyForPower(breakawayPowerW)
+// pbDeltaFrac is the (deterministic) dT/T ratio the virtual operator uses at
+// sweep index i; it varies between 3 % and 7 % so dT is not a trivial function of T.
+func pbDeltaFrac(i int) float64 {
+	x := math.Sin(float64(i)*12.9898+78.233) * 43758.5453
+	return pbDeltaFracMin + pbDeltaFracSpan*(x-math.Floor(x))
 }
 
-type ThermalFrame struct {
-	Phase               string  `json:"phase"`
-	TimeS               float64 `json:"timeS"`
-	TemperatureK        float64 `json:"temperatureK"`
-	BaseTemperatureSetK float64 `json:"baseTemperatureSetK"`
-	TargetTemperatureK  float64 `json:"targetTemperatureK"`
-	EffectiveTargetK    float64 `json:"effectiveTargetK"`
+func pbIndexForT(tK float64) int {
+	i := int(math.Round((tK - pbSweepStartK) / pbSweepStepK))
+	if i < 0 {
+		return 0
+	}
+	if i >= pbSweepPoints {
+		return pbSweepPoints - 1
+	}
+	return i
+}
 
-	SampleIndex int `json:"sampleIndex"`
+type pbMeas struct {
+	sc       bool
+	lambda   float64
+	deltaT   float64
+	supply   heaterSupply
+	tcUV     float64
+	lambdaE  float64
+	lambdaP  float64
+	rhoEffOm float64
+}
 
-	FieldOe           float64 `json:"fieldOe"`
-	CriticalFieldOe   float64 `json:"criticalFieldOe"`
+// pbMeasure evaluates the experiment at (tK, fieldOe). With heaterOn the gradient
+// heater delivers the power that produces dT = frac*T across the taps.
+func pbMeasure(tK, fieldOe, frac float64, heaterOn bool) pbMeas {
+	sc := pbIsSuperconducting(tK, fieldOe)
+	lambda := pbLambdaN(tK)
+	if sc {
+		lambda = pbLambdaSC(tK)
+	}
+	le, lp, rho := pbComponents(tK, sc)
+	m := pbMeas{sc: sc, lambda: lambda, lambdaE: le, lambdaP: lp, rhoEffOm: rho}
+	if heaterOn && lambda > 0 {
+		m.deltaT = frac * tK
+		m.supply = supplyForPower(lambda * sampleAreaM2 * m.deltaT / tapGapM)
+		m.tcUV = m.deltaT * thermocoupleSeebeckUVPerK
+	}
+	return m
+}
+
+// ---------------------------------------------------------------------------
+//  Wire types
+// ---------------------------------------------------------------------------
+
+type pbEnvelope struct {
+	Type    string `json:"type"`
+	Payload any    `json:"payload"`
+}
+
+type pbPoint struct {
+	Index             int     `json:"index"`
+	Curve             int     `json:"curve"`
+	TemperatureK      float64 `json:"temperatureK"`
+	FieldH            float64 `json:"fieldH"`
+	IsSuperconducting bool    `json:"isSuperconducting"`
+	PowerMW           float64 `json:"powerMW"`
+	VoltageV          float64 `json:"voltageV"`
+	CurrentMA         float64 `json:"currentMA"`
+	DeltaTK           float64 `json:"deltaTK"`
+	ThermocoupleUV    float64 `json:"thermocoupleUV"`
+	LambdaWmK         float64 `json:"lambdaWmK"`
+}
+
+type pbFrame struct {
+	Ack   int64  `json:"ack"`
+	Phase string `json:"phase"`
+	Mode  string `json:"mode"`
+	Curve int    `json:"curve"`
+
+	FieldH            float64 `json:"fieldH"`
+	SolenoidCurrentA  float64 `json:"solenoidCurrentA"`
+	TemperatureK      float64 `json:"temperatureK"`
+	CooldownProgress  float64 `json:"cooldownProgress"`
+	Timestamp         float64 `json:"timestamp"`
 	IsSuperconducting bool    `json:"isSuperconducting"`
 	State             string  `json:"state"`
 
-	Rho           *float64 `json:"rho,omitempty"`
-	ResistanceOhm *float64 `json:"resistanceOhm,omitempty"`
-	Overload      bool     `json:"overload"`
-
-	GradientHeaterOn  bool    `json:"gradientHeaterOn"`
-	GradientTempK     float64 `json:"gradientTempK"`
-	GradientPowerMW   float64 `json:"gradientPowerMW"`
-	BreakawayHeaterOn bool    `json:"breakawayHeaterOn"`
-	BreakawayPowerMW  float64 `json:"breakawayPowerMW"`
-	PowerW            float64 `json:"powerW"`
-
-	SolenoidCurrentA float64 `json:"solenoidCurrentA"`
+	GradientPowerMW    float64 `json:"gradientPowerMW"`
+	GradientVoltageV   float64 `json:"gradientVoltageV"`
+	GradientCurrentMA  float64 `json:"gradientCurrentMA"`
+	BreakawayPowerMW   float64 `json:"breakawayPowerMW"`
+	BreakawayVoltageV  float64 `json:"breakawayVoltageV"`
+	BreakawayCurrentMA float64 `json:"breakawayCurrentMA"`
 
 	DeltaTK        float64 `json:"deltaTK"`
-	LambdaWmK      float64 `json:"lambdaWmK"`
 	ThermocoupleUV float64 `json:"thermocoupleUV"`
+	ThermometerOhm float64 `json:"thermometerOhm"`
+	LambdaWmK      float64 `json:"lambdaWmK"`
 
-	ThermometerOhm       float64 `json:"thermometerOhm"`
-	ThermometerCurrentUA float64 `json:"thermometerCurrentUA"`
+	// diagnostic decomposition (not shown in the student UI)
+	LambdaElectronicWmK float64 `json:"lambdaElectronicWmK"`
+	LambdaPhononWmK     float64 `json:"lambdaPhononWmK"`
+	WFResistivityOhmM   float64 `json:"wfResistivityOhmM"`
 
-	VoltmeterV727mV float64 `json:"voltmeterV727mV"`
-	VoltmeterV734mV float64 `json:"voltmeterV734mV"`
-	VoltmeterV238uV float64 `json:"voltmeterV238uV"`
-
-	SweepActive   bool    `json:"sweepActive"`
-	SweepProgress float64 `json:"sweepProgress"`
-	HeaterPercent float64 `json:"heaterPercent"`
-	SweepFromK    float64 `json:"sweepFromK"`
-	SweepToK      float64 `json:"sweepToK"`
-	SweepStepK    float64 `json:"sweepStepK"`
-	SweepDwellS   float64 `json:"sweepDwellS"`
-	SweepSetpntK  float64 `json:"sweepSetpointK"`
+	Registered    int       `json:"registered"`
+	Total         int       `json:"total"`
+	SweepProgress float64   `json:"sweepProgress"`
+	Points        []pbPoint `json:"points,omitempty"`
 }
 
-type ThermalPoint struct {
-	ID           int      `json:"id"`
-	TemperatureK float64  `json:"temperatureK"`
-	SetpointK    float64  `json:"setpointK"`
-	PowerW       float64  `json:"powerW"`
-	PowerMW      float64  `json:"powerMW"`
-	DeltaTK      float64  `json:"deltaTK"`
-	LambdaWmK    float64  `json:"lambdaWmK"`
-	FieldOe      float64  `json:"fieldOe"`
-	Rho          *float64 `json:"rho,omitempty"`
-	Overload     bool     `json:"overload"`
-	State        string   `json:"state"`
+type pbCommand struct {
+	Curve            *int      `json:"curve"`
+	FieldH           *float64  `json:"fieldH"`
+	FieldOe          *float64  `json:"fieldOe"`
+	SolenoidCurrentA *float64  `json:"solenoidCurrentA"`
+	Mode             *string   `json:"mode"`
+	Temperatures     []float64 `json:"temperatures"`
 }
+
+func pbNormalizeCmd(t string) string {
+	t = strings.ToUpper(strings.TrimSpace(t))
+	return strings.TrimPrefix(t, "CMD_")
+}
+
+// ---------------------------------------------------------------------------
+//  Simulator
+// ---------------------------------------------------------------------------
+
+type ThermalSimulator struct {
+	phase string
+	mode  string
+
+	curve  int
+	fieldH float64
+
+	timeS            float64
+	cooldownElapsedS float64
+	tempK            float64
+	nextIndex        int
+	registered       int
+
+	pending []pbPoint
+	events  []any
+
+	lastSeq   int64
+	dirty     bool
+	tickCount uint64
+}
+
+func NewThermalSimulator() LabSimulator {
+	sim := &ThermalSimulator{mode: pbModeContinuous}
+	sim.curve = 1
+	sim.fieldH = pbFieldForCurve(1)
+	sim.resetRun()
+	return sim
+}
+
+func (sim *ThermalSimulator) DrainEvents() []any {
+	if len(sim.events) == 0 {
+		return nil
+	}
+	out := sim.events
+	sim.events = nil
+	return out
+}
+
+func (sim *ThermalSimulator) emit(t string, payload any) {
+	sim.events = append(sim.events, pbEnvelope{Type: t, Payload: payload})
+}
+
+func (sim *ThermalSimulator) resetRun() {
+	sim.phase = pbPhaseIdle
+	sim.timeS = 0
+	sim.cooldownElapsedS = 0
+	sim.tempK = pbBathK
+	sim.nextIndex = 0
+	sim.registered = 0
+	sim.pending = nil
+}
+
+func (sim *ThermalSimulator) canReconfigure() bool {
+	return sim.phase == pbPhaseIdle || sim.phase == pbPhaseCompleted
+}
+
+func (sim *ThermalSimulator) setField(h float64) {
+	if !sim.canReconfigure() {
+		return
+	}
+	curve := pbCurveForField(h)
+	if sim.phase == pbPhaseCompleted && curve != sim.curve {
+		sim.resetRun()
+	}
+	sim.curve = curve
+	sim.fieldH = pbFieldForCurve(curve)
+}
+
+func (sim *ThermalSimulator) HandleMessage(msgType string, raw json.RawMessage) {
+	var env struct {
+		Type    string          `json:"type"`
+		Payload json.RawMessage `json:"payload"`
+		Seq     *int64          `json:"seq"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return
+	}
+	if env.Seq != nil && *env.Seq > sim.lastSeq {
+		sim.lastSeq = *env.Seq
+	}
+	sim.dirty = true
+
+	var cmd pbCommand
+	body := []byte(env.Payload)
+	if len(body) == 0 || string(body) == "null" {
+		body = raw
+	}
+	_ = json.Unmarshal(body, &cmd)
+
+	switch pbNormalizeCmd(msgType) {
+	case "SET_FIELD":
+		if v := pbFieldArg(cmd); v != nil {
+			sim.setField(*v)
+		}
+	case "SET_CURVE":
+		if cmd.Curve != nil {
+			sim.setField(pbFieldForCurve(*cmd.Curve))
+		}
+	case "START_SWEEP":
+		sim.startSweep(cmd)
+	case "STEP":
+		sim.stepDiscrete()
+	case "STOP", "RESET":
+		sim.resetRun()
+	case "GET_CURVE":
+		sim.emitCurveData(cmd)
+	}
+}
+
+func pbFieldArg(c pbCommand) *float64 {
+	switch {
+	case c.FieldH != nil:
+		return c.FieldH
+	case c.FieldOe != nil:
+		return c.FieldOe
+	case c.SolenoidCurrentA != nil:
+		v := *c.SolenoidCurrentA * solenoidOePerAmp
+		return &v
+	}
+	return nil
+}
+
+func (sim *ThermalSimulator) startSweep(cmd pbCommand) {
+	if sim.phase != pbPhaseIdle {
+		return
+	}
+	if v := pbFieldArg(cmd); v != nil {
+		sim.setField(*v)
+	} else if cmd.Curve != nil {
+		sim.setField(pbFieldForCurve(*cmd.Curve))
+	}
+	if cmd.Mode != nil {
+		switch *cmd.Mode {
+		case pbModeContinuous, pbModeDiscrete:
+			sim.mode = *cmd.Mode
+		}
+	}
+	sim.resetRun()
+	sim.phase = pbPhaseCooling
+}
+
+func (sim *ThermalSimulator) stepDiscrete() {
+	if sim.phase != pbPhaseMeasuring || sim.mode != pbModeDiscrete {
+		return
+	}
+	if sim.nextIndex < pbSweepPoints {
+		sim.tempK = pbGridK(sim.nextIndex)
+		sim.registerPoint(sim.nextIndex)
+		sim.nextIndex++
+	}
+	if sim.registered >= pbSweepPoints {
+		sim.complete()
+	}
+}
+
+func (sim *ThermalSimulator) registerPoint(i int) {
+	t := pbGridK(i)
+	m := pbMeasure(t, sim.fieldH, pbDeltaFrac(i), true)
+	sim.pending = append(sim.pending, pbPoint{
+		Index:             i,
+		Curve:             sim.curve,
+		TemperatureK:      t,
+		FieldH:            sim.fieldH,
+		IsSuperconducting: m.sc,
+		PowerMW:           m.supply.PowerW * 1e3,
+		VoltageV:          m.supply.VoltageV,
+		CurrentMA:         m.supply.CurrentA * 1e3,
+		DeltaTK:           m.deltaT,
+		ThermocoupleUV:    m.tcUV,
+		LambdaWmK:         m.lambda,
+	})
+	sim.registered++
+}
+
+func (sim *ThermalSimulator) complete() {
+	sim.tempK = pbGridK(pbSweepPoints - 1)
+	sim.phase = pbPhaseCompleted
+	sim.emit(pbEvtSweepComplete, map[string]any{
+		"curve":  sim.curve,
+		"fieldH": sim.fieldH,
+		"points": sim.registered,
+	})
+}
+
+// FlushCommands is called by the connection loop right after inbound commands
+// were dispatched, so the UI reacts without waiting for the next telemetry tick.
+func (sim *ThermalSimulator) FlushCommands() (any, bool) {
+	if !sim.dirty {
+		return nil, false
+	}
+	sim.dirty = false
+	frame := sim.buildFrame()
+	sim.pending = nil
+	return pbEnvelope{Type: pbEvtState, Payload: frame}, true
+}
+
+func (sim *ThermalSimulator) Tick(dt float64) (any, bool) {
+	sim.tickCount++
+	prev := sim.phase
+
+	if sim.phase != pbPhaseIdle && sim.phase != pbPhaseCompleted {
+		sim.timeS += dt
+	}
+
+	switch sim.phase {
+	case pbPhaseCooling:
+		sim.cooldownElapsedS += dt
+		p := pbClamp(sim.cooldownElapsedS/pbCooldownS, 0, 1)
+		sim.tempK = pbBathK + (pbSweepStartK-pbBathK)*smoothstep(p)
+		if p >= 1 {
+			sim.phase = pbPhaseMeasuring
+			sim.tempK = pbGridK(0)
+			sim.registerPoint(0)
+			sim.nextIndex = 1
+		}
+
+	case pbPhaseMeasuring:
+		if sim.mode == pbModeContinuous {
+			sim.tempK = math.Min(sim.tempK+pbSweepRateKPerS*dt, pbSweepEndK)
+			for sim.nextIndex < pbSweepPoints && sim.tempK >= pbGridK(sim.nextIndex)-pbEps {
+				sim.registerPoint(sim.nextIndex)
+				sim.nextIndex++
+			}
+			if sim.registered >= pbSweepPoints {
+				sim.complete()
+			}
+		}
+	}
+
+	send := sim.phase != prev || len(sim.pending) > 0 || sim.tickCount%telemetryTickDivisor == 0
+	frame := sim.buildFrame()
+	if send {
+		sim.pending = nil
+		sim.dirty = false
+	}
+	return pbEnvelope{Type: pbEvtState, Payload: frame}, send
+}
+
+func (sim *ThermalSimulator) buildFrame() pbFrame {
+	heaterOn := sim.phase == pbPhaseMeasuring
+	m := pbMeasure(sim.tempK, sim.fieldH, pbDeltaFrac(pbIndexForT(sim.tempK)), heaterOn)
+
+	pb := supplyForPower(0)
+	if heaterOn {
+		pb = supplyForPower(pbBreakawayBaseW + pbBreakawayWPerK*math.Max(0, sim.tempK-pbSweepStartK))
+	}
+
+	lambda, le, lp, rho := 0.0, 0.0, 0.0, 0.0
+	if heaterOn {
+		lambda, le, lp, rho = m.lambda, m.lambdaE, m.lambdaP, m.rhoEffOm
+	}
+
+	cool := 0.0
+	switch sim.phase {
+	case pbPhaseCooling:
+		cool = pbClamp(sim.cooldownElapsedS/pbCooldownS, 0, 1)
+	case pbPhaseMeasuring, pbPhaseCompleted:
+		cool = 1
+	}
+
+	return pbFrame{
+		Ack:   sim.lastSeq,
+		Phase: sim.phase,
+		Mode:  sim.mode,
+		Curve: sim.curve,
+
+		FieldH:            sim.fieldH,
+		SolenoidCurrentA:  pbClamp(sim.fieldH/solenoidOePerAmp, 0, maxSolenoidCurrentA),
+		TemperatureK:      sim.tempK,
+		CooldownProgress:  cool,
+		Timestamp:         sim.timeS,
+		IsSuperconducting: m.sc,
+		State:             stateLabel(m.sc),
+
+		GradientPowerMW:    m.supply.PowerW * 1e3,
+		GradientVoltageV:   m.supply.VoltageV,
+		GradientCurrentMA:  m.supply.CurrentA * 1e3,
+		BreakawayPowerMW:   pb.PowerW * 1e3,
+		BreakawayVoltageV:  pb.VoltageV,
+		BreakawayCurrentMA: pb.CurrentA * 1e3,
+
+		DeltaTK:        m.deltaT,
+		ThermocoupleUV: m.tcUV,
+		ThermometerOhm: pbThermometerOhm0 + pbThermometerK/math.Max(sim.tempK, 0.5),
+		LambdaWmK:      lambda,
+
+		LambdaElectronicWmK: le,
+		LambdaPhononWmK:     lp,
+		WFResistivityOhmM:   rho,
+
+		Registered:    sim.registered,
+		Total:         pbSweepPoints,
+		SweepProgress: float64(sim.registered) / float64(pbSweepPoints),
+		Points:        append([]pbPoint(nil), sim.pending...),
+	}
+}
+
+// emitCurveData serves the benchmark curves (and the curve of the current field
+// setting) on the requested temperature grid -- default: the 0.1 K dataset grid.
+func (sim *ThermalSimulator) emitCurveData(cmd pbCommand) {
+	xs := cmd.Temperatures
+	if len(xs) == 0 {
+		xs = make([]float64, pbDatasetPoints)
+		for i := range xs {
+			xs[i] = float64(i) * pbDatasetStepK
+		}
+	}
+	if len(xs) > pbMaxCurveXs {
+		xs = xs[:pbMaxCurveXs]
+	}
+	sc := make([]float64, len(xs))
+	nm := make([]float64, len(xs))
+	sel := make([]float64, len(xs))
+	flags := make([]bool, len(xs))
+	for i, t := range xs {
+		sc[i] = pbLambdaSC(t)
+		nm[i] = pbLambdaN(t)
+		flags[i] = pbIsSuperconducting(t, sim.fieldH)
+		if flags[i] {
+			sel[i] = sc[i]
+		} else {
+			sel[i] = nm[i]
+		}
+	}
+	sim.emit(pbEvtCurveData, map[string]any{
+		"curve":             sim.curve,
+		"fieldH":            sim.fieldH,
+		"temperatureK":      xs,
+		"lambdaSC":          sc,
+		"lambdaN":           nm,
+		"lambdaSelected":    sel,
+		"isSuperconducting": flags,
+	})
+}
+
+// ---------------------------------------------------------------------------
+//  Shared helpers kept for the other simulators in this package
+// ---------------------------------------------------------------------------
+
+const EvtArrayBuffer = "ARRAY_BUFFER"
 
 type ArrayBufferEvent struct {
 	Type string          `json:"type"`
@@ -369,35 +828,6 @@ type ArrayBufferMeta struct {
 	BreakawayHeaterOn bool    `json:"breakawayHeaterOn"`
 }
 
-type thermalCommand struct {
-	TemperatureK       *float64 `json:"temperatureK"`
-	TargetTemperatureK *float64 `json:"targetTemperatureK"`
-	BaseTempK          *float64 `json:"baseTemperatureK"`
-
-	On       *bool    `json:"on"`
-	Enabled  *bool    `json:"enabled"`
-	CurrentA *float64 `json:"currentA"`
-
-	GradientHeaterOn *bool    `json:"gradientHeaterOn"`
-	GradientTempK    *float64 `json:"gradientTempK"`
-
-	BreakawayHeaterOn *bool `json:"breakawayHeaterOn"`
-
-	SolenoidCurrentA *float64 `json:"solenoidCurrentA"`
-
-	SampleIndex *int `json:"sampleIndex"`
-	RunIndex    *int `json:"runIndex"`
-
-	X *string `json:"x"`
-
-	FromK  *float64 `json:"fromK"`
-	StartK *float64 `json:"startK"`
-	ToK    *float64 `json:"toK"`
-	EndK   *float64 `json:"endK"`
-	StepK  *float64 `json:"stepK"`
-	DwellS *float64 `json:"dwellS"`
-}
-
 func firstFloat(vals ...*float64) *float64 {
 	for _, v := range vals {
 		if v != nil {
@@ -416,493 +846,9 @@ func firstBool(vals ...*bool) *bool {
 	return nil
 }
 
-type ThermalSimulator struct {
-	phase     string
-	prevPhase string
-	timeS     float64
-
-	temperatureK        float64
-	baseTemperatureSetK float64
-	sweepSetpointK      float64
-
-	sampleIndex int
-
-	gradientHeaterOn  bool
-	gradientTempK     float64
-	breakawayHeaterOn bool
-
-	solenoidCurrentA float64
-
-	sweepFromK         float64
-	sweepToK           float64
-	sweepStepK         float64
-	sweepDwellS        float64
-	sweepDwellElapsedS float64
-	sweepDirection     float64
-
-	nextPointID int
-	tickCount   uint64
-
-	events []any
-
-	rng *rand.Rand
-}
-
-func NewThermalSimulator() LabSimulator {
-	return &ThermalSimulator{
-		phase:               PhaseIdle,
-		prevPhase:           PhaseIdle,
-		temperatureK:        defaultSweepFromK,
-		baseTemperatureSetK: defaultSweepFromK,
-		sweepSetpointK:      defaultSweepFromK,
-
-		gradientTempK: gradientTempMinK,
-
-		sweepFromK:     defaultSweepFromK,
-		sweepToK:       defaultSweepToK,
-		sweepStepK:     defaultSweepStepK,
-		sweepDwellS:    defaultSweepDwellS,
-		sweepDirection: 1,
-		nextPointID:    1,
-		rng:            rand.New(rand.NewSource(time.Now().UnixNano())),
-	}
-}
-
-func (sim *ThermalSimulator) DrainEvents() []any {
-	if len(sim.events) == 0 {
-		return nil
-	}
-	out := sim.events
-	sim.events = nil
-	return out
-}
-
-func (sim *ThermalSimulator) emit(evtType string, data any) {
-	sim.events = append(sim.events, StateEnvelope{Type: evtType, Data: data})
-}
-
-func (sim *ThermalSimulator) fieldOe() float64 { return sim.solenoidCurrentA * solenoidOePerAmp }
-
-func (sim *ThermalSimulator) activeSetpointK() float64 {
-	if sim.phase == PhaseSweeping {
-		return sim.sweepSetpointK
-	}
-	return sim.baseTemperatureSetK
-}
-
-func (sim *ThermalSimulator) effectiveTargetK() float64 {
-	target := sim.activeSetpointK()
-	target += gradientKPerMW * gradientSupply(sim.gradientHeaterOn, sim.gradientTempK).PowerW * 1e3
-	target += breakawayKPerMW * breakawaySupply(sim.breakawayHeaterOn).PowerW * 1e3
-	target += solenoidKPerA2 * sim.solenoidCurrentA * sim.solenoidCurrentA
-	return clamp(target, thermalMinK, thermalMaxK)
-}
-
-func (sim *ThermalSimulator) markManual() {
-	if sim.phase != PhaseSweeping {
-		sim.phase = PhaseManual
-	}
-}
-
-func (sim *ThermalSimulator) setGradientTemp(v float64) {
-	sim.gradientTempK = clamp(v, gradientTempMinK, gradientTempMaxK)
-}
-
-func (sim *ThermalSimulator) applyActuators(cmd thermalCommand) {
-	if v := cmd.GradientHeaterOn; v != nil {
-		sim.gradientHeaterOn = *v
-	}
-	if v := cmd.GradientTempK; v != nil {
-		sim.setGradientTemp(*v)
-	}
-	if v := cmd.BreakawayHeaterOn; v != nil {
-		sim.breakawayHeaterOn = *v
-	}
-	if v := cmd.SolenoidCurrentA; v != nil {
-		sim.solenoidCurrentA = clamp(*v, 0, maxSolenoidCurrentA)
-	}
-	if v := cmd.SampleIndex; v != nil {
-		sim.sampleIndex = clampIndex(*v)
-	}
-	if v := firstFloat(cmd.TemperatureK, cmd.TargetTemperatureK, cmd.BaseTempK); v != nil {
-		sim.baseTemperatureSetK = clamp(*v, thermalMinK, thermalMaxK)
-	}
-}
-
-func clampIndex(i int) int {
-	if i < 0 || i >= len(sampleConfigs) {
-		return 0
-	}
-	return i
-}
-
-func (sim *ThermalSimulator) HandleMessage(msgType string, raw json.RawMessage) {
-	var cmd thermalCommand
-	if payload := ExtractPayload(raw); len(payload) > 0 {
-		if err := json.Unmarshal(payload, &cmd); err != nil {
-			return
-		}
-	}
-
-	switch NormalizeCmdType(msgType) {
-
-	case thermalCmdSetBaseTemp:
-		v := firstFloat(cmd.TemperatureK, cmd.TargetTemperatureK, cmd.BaseTempK)
-		if v == nil {
-			return
-		}
-		sim.baseTemperatureSetK = clamp(*v, thermalMinK, thermalMaxK)
-		sim.markManual()
-
-	case thermalCmdSetGradientHeater:
-
-		if on := firstBool(cmd.On, cmd.Enabled, cmd.GradientHeaterOn); on != nil {
-			sim.gradientHeaterOn = *on
-		}
-		if t := firstFloat(cmd.GradientTempK, cmd.TemperatureK); t != nil {
-			sim.setGradientTemp(*t)
-		}
-		sim.markManual()
-
-	case thermalCmdSetBreakawayHeater:
-		if on := firstBool(cmd.On, cmd.Enabled, cmd.BreakawayHeaterOn); on != nil {
-			sim.breakawayHeaterOn = *on
-		}
-		sim.markManual()
-
-	case thermalCmdSetSolenoidCurrent:
-		v := firstFloat(cmd.CurrentA, cmd.SolenoidCurrentA)
-		if v == nil {
-			return
-		}
-		sim.solenoidCurrentA = clamp(*v, 0, maxSolenoidCurrentA)
-		sim.markManual()
-
-	case thermalCmdSetSample:
-		if cmd.SampleIndex != nil {
-			sim.sampleIndex = clampIndex(*cmd.SampleIndex)
-		}
-
-	case thermalCmdSyncState:
-		sim.applyActuators(cmd)
-		sim.markManual()
-
-	case thermalCmdStartSweep:
-		sim.startSweep(cmd)
-
-	case thermalCmdStop:
-		sim.stopSweep()
-
-	case thermalCmdRecordPoint:
-		sim.queuePointAtCurrentState()
-
-	case thermalCmdGetCurve:
-		sim.applyActuators(cmd)
-		sim.emitCurveBuffer(thermalCmdGetCurve, cmd)
-
-	case thermalCmdReset:
-		sim.resetAll()
-	}
-}
-
-func (sim *ThermalSimulator) startSweep(cmd thermalCommand) {
-	sim.applyActuators(cmd)
-
-	if v := firstFloat(cmd.FromK, cmd.StartK); v != nil {
-		sim.sweepFromK = clamp(*v, thermalMinK, thermalMaxK)
-	}
-	if v := firstFloat(cmd.ToK, cmd.EndK); v != nil {
-		sim.sweepToK = clamp(*v, thermalMinK, thermalMaxK)
-	}
-	if v := firstFloat(cmd.StepK); v != nil && *v > 0 {
-		sim.sweepStepK = math.Abs(*v)
-	}
-	if sim.sweepStepK <= 0 {
-		sim.sweepStepK = defaultSweepStepK
-	}
-	if v := firstFloat(cmd.DwellS); v != nil && *v > 0 {
-		sim.sweepDwellS = *v
-	}
-	if sim.sweepDwellS <= 0 {
-		sim.sweepDwellS = defaultSweepDwellS
-	}
-
-	sim.sweepDirection = 1
-	if sim.sweepToK < sim.sweepFromK {
-		sim.sweepDirection = -1
-	}
-
-	sim.sweepSetpointK = sim.sweepFromK
-	sim.sweepDwellElapsedS = 0
-	sim.timeS = 0
-	sim.phase = PhaseSweeping
-
-	sim.emitCurveBuffer(thermalCmdStartSweep, cmd)
-}
-
-func (sim *ThermalSimulator) stopSweep() {
-	if sim.phase == PhaseSweeping {
-		sim.baseTemperatureSetK = clamp(sim.sweepSetpointK, thermalMinK, thermalMaxK)
-	}
-	sim.sweepDwellElapsedS = 0
-	sim.phase = PhaseManual
-}
-
-func (sim *ThermalSimulator) resetAll() {
-	sim.phase = PhaseIdle
-	sim.timeS = 0
-	sim.temperatureK = defaultSweepFromK
-	sim.baseTemperatureSetK = defaultSweepFromK
-	sim.sweepSetpointK = defaultSweepFromK
-	sim.gradientHeaterOn = false
-	sim.gradientTempK = gradientTempMinK
-	sim.breakawayHeaterOn = false
-	sim.solenoidCurrentA = 0
-	sim.sweepFromK = defaultSweepFromK
-	sim.sweepToK = defaultSweepToK
-	sim.sweepStepK = defaultSweepStepK
-	sim.sweepDwellS = defaultSweepDwellS
-	sim.sweepDwellElapsedS = 0
-	sim.sweepDirection = 1
-	sim.nextPointID = 1
-}
-
-func (sim *ThermalSimulator) Tick(dt float64) (any, bool) {
-	sim.tickCount++
-	sim.timeS += dt
-
-	stepPending := false
-	sweepFinished := false
-
-	if sim.phase == PhaseSweeping {
-		sim.sweepDwellElapsedS += dt
-		if sim.sweepDwellElapsedS >= sim.sweepDwellS {
-			sim.sweepDwellElapsedS = 0
-			stepPending = true
-
-			next := sim.sweepSetpointK + sim.sweepDirection*sim.sweepStepK
-			past := (sim.sweepDirection > 0 && next > sim.sweepToK+sweepEpsK) ||
-				(sim.sweepDirection < 0 && next < sim.sweepToK-sweepEpsK)
-
-			if past {
-				sweepFinished = true
-			} else {
-				sim.sweepSetpointK = clamp(next, thermalMinK, thermalMaxK)
-			}
-		}
-	}
-
-	targetK := sim.effectiveTargetK()
-	alpha := 1 - math.Exp(-dt/thermalTauS)
-	sim.temperatureK += (targetK - sim.temperatureK) * alpha
-	sim.temperatureK = clamp(sim.temperatureK, thermalMinK, thermalMaxK)
-
-	m := sim.measure()
-
-	if sweepFinished {
-		sim.baseTemperatureSetK = clamp(sim.sweepToK, thermalMinK, thermalMaxK)
-		sim.phase = PhaseManual
-		sim.sweepDwellElapsedS = 0
-		sim.emit(EvtSweepComplete, map[string]any{
-			"fromK":  sim.sweepFromK,
-			"toK":    sim.sweepToK,
-			"stepK":  sim.sweepStepK,
-			"dwellS": sim.sweepDwellS,
-			"points": curvePointCount,
-		})
-	}
-
-	frame := sim.buildFrame(m)
-
-	phaseChanged := sim.phase != sim.prevPhase
-	if phaseChanged {
-		sim.emit(EvtPhaseChange, map[string]any{"phase": sim.phase, "previous": sim.prevPhase})
-		sim.prevPhase = sim.phase
-	}
-
-	send := phaseChanged || stepPending || sweepFinished ||
-		sim.tickCount%telemetryTickDivisor == 0
-
-	return StateEnvelope{Type: EvtState, Data: frame}, send
-}
-
-type thermalEval struct {
-	fieldOe     float64
-	critFieldOe float64
-	sc          bool
-	rhoOhmCm    float64
-	overload    bool
-	resistance  float64
-	lambda      float64
-	deltaT      float64
-	supply      heaterSupply
-}
-
-func (sim *ThermalSimulator) evalAt(tK float64) thermalEval {
-	s := sampleAt(sim.sampleIndex)
-	h := sim.fieldOe()
-	sc := isSuperconductingFor(h, tK, s)
-	rho := sampleResistivityOhmCm(tK, h, s)
-	supply := gradientSupply(sim.gradientHeaterOn, sim.gradientTempK)
-	lambda := thermalLambdaWmK(tK, sc, h, s)
-	return thermalEval{
-		fieldOe:     h,
-		critFieldOe: criticalFieldOeFor(tK, s),
-		sc:          sc,
-		rhoOhmCm:    rho,
-		overload:    !sc && rho > rhoComplianceOhm,
-		resistance:  resistanceFromResistivity(rho),
-		lambda:      lambda,
-		deltaT:      deltaTFor(supply.PowerW, lambda),
-		supply:      supply,
-	}
-}
-
-func stateLabel(sc bool) string {
-	if sc {
-		return "SC"
-	}
-	return "N"
-}
-
-type thermalMeasurement struct {
-	thermalEval
-	readingK       float64
-	thermocoupleUV float64
-	thermometerOhm float64
-	thermometerUA  float64
-	v727mV         float64
-	v734mV         float64
-	v238uV         float64
-	heaterPercent  float64
-}
-
-func (sim *ThermalSimulator) measure() thermalMeasurement {
-	noise := 1 + (sim.rng.Float64()*2-1)*thermalNoiseFraction
-	reading := math.Max(thermometerFloorK, sim.temperatureK*noise)
-
-	e := sim.evalAt(sim.temperatureK)
-
-	thermocoupleUV := e.deltaT * thermocoupleSeebeckUVPerK
-	thermometerUA := thermometerBaseCurrentUA
-	thermometerOhm := 100 + 2000/reading
-
-	heaterPercent := 100 * e.supply.PowerW / maxGradientPowerW
-	if sim.breakawayHeaterOn {
-		heaterPercent += 100 * breakawayPowerW / maxGradientPowerW
-	}
-
-	return thermalMeasurement{
-		thermalEval:    e,
-		readingK:       reading,
-		thermocoupleUV: thermocoupleUV,
-		thermometerOhm: thermometerOhm,
-		thermometerUA:  thermometerUA,
-		v727mV:         e.supply.VoltageV * 1000.0,
-		v734mV:         thermometerOhm * thermometerUA * 1e-3,
-		v238uV:         thermocoupleUV,
-		heaterPercent:  math.Min(100, heaterPercent),
-	}
-}
-
-func (sim *ThermalSimulator) queuePointAtCurrentState() {
-	sim.queuePoint(sim.measure())
-}
-
-func (sim *ThermalSimulator) queuePoint(m thermalMeasurement) {
-	if m.lambda <= 0 {
-		return
-	}
-	var rho *float64
-	if !m.overload {
-		r := m.rhoOhmCm
-		rho = &r
-	}
-	point := ThermalPoint{
-		ID:           sim.nextPointID,
-		TemperatureK: m.readingK,
-		SetpointK:    sim.activeSetpointK(),
-		PowerW:       m.supply.PowerW,
-		PowerMW:      m.supply.PowerW * 1e3,
-		DeltaTK:      m.deltaT,
-		LambdaWmK:    m.lambda,
-		FieldOe:      m.fieldOe,
-		Rho:          rho,
-		Overload:     m.overload,
-		State:        stateLabel(m.sc),
-	}
-	sim.nextPointID++
-	sim.emit(EvtPointRecorded, point)
-}
-
-func (sim *ThermalSimulator) buildFrame(m thermalMeasurement) ThermalFrame {
-	progress := 0.0
-	if span := sim.sweepToK - sim.sweepFromK; math.Abs(span) > sweepEpsK {
-		progress = clamp((sim.sweepSetpointK-sim.sweepFromK)/span, 0, 1)
-	}
-
-	var rho, res *float64
-	if !m.overload {
-		r, rr := m.rhoOhmCm, m.resistance
-		rho, res = &r, &rr
-	}
-
-	return ThermalFrame{
-		Phase:               sim.phase,
-		TimeS:               sim.timeS,
-		TemperatureK:        m.readingK,
-		BaseTemperatureSetK: sim.baseTemperatureSetK,
-		TargetTemperatureK:  sim.activeSetpointK(),
-		EffectiveTargetK:    sim.effectiveTargetK(),
-
-		SampleIndex: sim.sampleIndex,
-
-		FieldOe:           m.fieldOe,
-		CriticalFieldOe:   m.critFieldOe,
-		IsSuperconducting: m.sc,
-		State:             stateLabel(m.sc),
-
-		Rho:           rho,
-		ResistanceOhm: res,
-		Overload:      m.overload,
-
-		GradientHeaterOn:  sim.gradientHeaterOn,
-		GradientTempK:     sim.gradientTempK,
-		GradientPowerMW:   m.supply.PowerW * 1e3,
-		BreakawayHeaterOn: sim.breakawayHeaterOn,
-		BreakawayPowerMW:  breakawaySupply(sim.breakawayHeaterOn).PowerW * 1e3,
-		PowerW:            m.supply.PowerW,
-
-		SolenoidCurrentA: sim.solenoidCurrentA,
-
-		DeltaTK:        m.deltaT,
-		LambdaWmK:      m.lambda,
-		ThermocoupleUV: m.thermocoupleUV,
-
-		ThermometerOhm:       m.thermometerOhm,
-		ThermometerCurrentUA: m.thermometerUA,
-
-		VoltmeterV727mV: m.v727mV,
-		VoltmeterV734mV: m.v734mV,
-		VoltmeterV238uV: m.v238uV,
-
-		SweepActive:   sim.phase == PhaseSweeping,
-		SweepProgress: progress,
-		HeaterPercent: m.heaterPercent,
-		SweepFromK:    sim.sweepFromK,
-		SweepToK:      sim.sweepToK,
-		SweepStepK:    sim.sweepStepK,
-		SweepDwellS:   sim.sweepDwellS,
-		SweepSetpntK:  sim.sweepSetpointK,
-	}
-}
-
-func curveGrid() []float64 {
-	xs := make([]float64, curvePointCount)
-	for i := range xs {
-		xs[i] = curveMinK + float64(i)*curveStepK
-	}
-	return xs
+func smoothstep(t float64) float64 {
+	c := pbClamp(t, 0, 1)
+	return c * c * (3 - 2*c)
 }
 
 func formatBufferValue(v float64) string {
@@ -923,67 +869,4 @@ func joinChannel(key string, vals []float64) string {
 		b.WriteString(formatBufferValue(v))
 	}
 	return b.String()
-}
-
-func (sim *ThermalSimulator) buildCurve(xs []float64) (data, aux string, meta ArrayBufferMeta) {
-	ys := make([]float64, len(xs))
-	hs := make([]float64, len(xs))
-	ps := make([]float64, len(xs))
-	dts := make([]float64, len(xs))
-	states := make([]string, len(xs))
-	for i, t := range xs {
-		e := sim.evalAt(t)
-		if e.overload {
-			ys[i] = math.NaN()
-		} else {
-			ys[i] = e.rhoOhmCm
-		}
-		hs[i] = e.fieldOe
-		ps[i] = e.supply.PowerW
-		dts[i] = e.deltaT
-		states[i] = stateLabel(e.sc)
-	}
-
-	data = FormatYPayload(ys)
-	aux = strings.Join([]string{
-		joinChannel("x", xs),
-		joinChannel("h_oe", hs),
-		joinChannel("p_w", ps),
-		joinChannel("dt_k", dts),
-		"state:" + strings.Join(states, "#"),
-	}, "\n")
-
-	supply := gradientSupply(sim.gradientHeaterOn, sim.gradientTempK)
-	meta = ArrayBufferMeta{
-		SampleIndex:       sim.sampleIndex,
-		Points:            len(xs),
-		TMinK:             curveMinK,
-		TMaxK:             curveMaxK,
-		FieldOe:           sim.fieldOe(),
-		PowerW:            supply.PowerW,
-		GradientHeaterOn:  sim.gradientHeaterOn,
-		BreakawayHeaterOn: sim.breakawayHeaterOn,
-	}
-	return data, aux, meta
-}
-
-func (sim *ThermalSimulator) emitCurveBuffer(reason string, cmd thermalCommand) {
-	xs := curveGrid()
-	if cmd.X != nil {
-		parsed, err := ParseXPayload(*cmd.X)
-		if err != nil {
-			sim.emit("ERROR", map[string]any{"reason": reason, "message": "invalid x payload: " + err.Error()})
-			return
-		}
-		xs = parsed
-	}
-	runIndex := 0
-	if cmd.RunIndex != nil && *cmd.RunIndex >= 0 {
-		runIndex = *cmd.RunIndex
-	}
-
-	data, aux, meta := sim.buildCurve(xs)
-	meta.Reason = reason
-	meta.RunIndex = runIndex
-	sim.events = append(sim.events, ArrayBufferEvent{Type: EvtArrayBuffer, Data: data, Aux: aux, Meta: meta})
 }
