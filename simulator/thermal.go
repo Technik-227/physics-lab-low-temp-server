@@ -3,6 +3,7 @@ package simulator
 import (
 	"encoding/json"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -21,11 +22,16 @@ import (
 //
 //  Physics
 //    lambda = lambda_e + lambda_p.  The measured lambda(T) is served from the
-//    benchmark dataset (blue = superconducting, orange = normal / field-induced
-//    normal state).  Normal state: lambda_e = L0*T/rho (Wiedemann-Franz).
+//    benchmark dataset teploprovodnost_svintsa_K_T.csv (100 knots, 0 ... 10 K):
+//      Kn_Normalzustand_W_mK          -> normal state          (curve 1, H = 300 Oe)
+//      Ks_SupraleitenderZustand_W_mK  -> superconducting state (curve 2, H = 0)
+//    Both columns coincide for T >= 4.646 K (the dataset transition point).
+//    Normal state: lambda_e = L0*T/rho (Wiedemann-Franz).
 //    Superconducting state: lambda_e is reduced by the Geilikman-Kresin factor
 //    lambda_es/lambda_en = F(T/Tc); the remainder is the phonon channel.
-//    State selection:  SC  <=>  T < Tc  and  H < Hc(T) = Hc0 (1 - (T/Tc)^2).
+//    State selection:  SC  <=>  T < Tt  and  H < Hc(T) = Hc0 (1 - (T/Tt)^2),
+//    with Tt = pbTransitionK and Hc0 = the 300 Oe solenoid setting, so that the
+//    300 Oe run is normal over the whole 0 ... 10 K range.
 //
 //  Measurement model (what a student reads off the instruments):
 //    P  = U*I    gradient-heater power
@@ -34,9 +40,10 @@ import (
 // =============================================================================
 
 const (
-	pbTcK = 7.2 // Pb transition temperature, K
+	// Dataset transition point: first knot where Ks == Kn (4.646 K in the CSV).
+	pbTransitionK = 4.646
 
-	hc0Oe               = 306.0 // thermodynamic critical field at T = 0, Oe
+	hc0Oe               = 300.0 // field that suppresses superconductivity down to T = 0 (= highest solenoid setting), Oe
 	solenoidOePerAmp    = 650.0 // solenoid constant, Oe/A
 	maxSolenoidCurrentA = 1.0
 
@@ -49,14 +56,14 @@ const (
 	heaterResistanceOhm       = 120.0
 	telemetryTickDivisor      = 3 // 60 Hz tick -> 20 Hz telemetry
 
+	// The sweep visits exactly the 100 dataset knots, T = 0.0 ... 10.0 K
+	// (spacing 10/99 K, rounded to 1 mK in the CSV).
 	pbDatasetPoints = 100
-	pbDatasetStepK  = 0.1
 
 	pbBathK           = 4.2 // helium bath, K
-	pbSweepStartK     = 1.0 // lowest reachable (sorption pump), K
-	pbSweepEndK       = 9.9
-	pbSweepStepK      = 0.1
-	pbSweepPoints     = 90 // 1.0 ... 9.9 K in 0.1 K steps
+	pbSweepStartK     = 0.0 // first dataset knot: both curves start at (0 K, 0 W/(m*K))
+	pbSweepEndK       = 10.0
+	pbSweepPoints     = pbDatasetPoints
 	pbSweepRateKPerS  = 0.5
 	pbCooldownS       = 3.0
 	pbBreakawayBaseW  = 1.0e-3
@@ -85,8 +92,13 @@ const (
 
 var sampleAreaM2 = math.Pi * math.Pow(rodDiameterM/2, 2)
 
-// pbFieldOptions are the discrete solenoid settings (Oe); index+1 is the curve id.
-var pbFieldOptions = [...]float64{0, 200, 240, 270, 300, 350}
+// pbFieldOptions are the two solenoid settings (Oe); index+1 is the curve id:
+//
+//	curve 1 = normal state          = 300 Oe (field above Hc, superconductivity suppressed)
+//	curve 2 = superconducting state =   0 Oe
+//
+// Keep in sync with CONDITION_FIELD_H in the frontend constants.js.
+var pbFieldOptions = [...]float64{300, 0}
 
 func pbClamp(v, lo, hi float64) float64 {
 	if v < lo {
@@ -115,37 +127,64 @@ func pbFieldForCurve(curve int) float64 {
 	return pbFieldOptions[curve-1]
 }
 
-// pbGridK returns the i-th sweep temperature (exactly on the dataset knots).
-func pbGridK(i int) float64 { return float64(10+i) / 10.0 }
+// pbGridK returns the i-th sweep temperature: exactly the i-th dataset knot.
+func pbGridK(i int) float64 { return pbDatasetT[pbClampIndex(i)] }
 
-// ---------------------------------------------------------------------------
-//  Benchmark dataset  (T = 0.0 ... 9.9 K, 0.1 K step; W/(m*K))
-// ---------------------------------------------------------------------------
-
-var pbLambdaSCTable = [pbDatasetPoints]float64{
-	0.00, 6.54, 13.08, 19.60, 26.10, 32.54, 38.91, 45.18, 51.34, 57.36,
-	63.22, 68.89, 74.37, 79.62, 84.63, 89.38, 93.85, 98.02, 101.88, 105.41,
-	108.60, 111.43, 113.89, 115.97, 117.65, 118.94, 119.82, 120.29, 120.34, 119.97,
-	119.18, 117.96, 116.33, 114.28, 111.82, 108.96, 105.71, 102.08, 98.09, 93.74,
-	89.06, 84.07, 78.78, 73.23, 67.43, 61.40, 62.00, 59.39, 56.90, 54.54,
-	52.30, 50.17, 48.14, 46.22, 44.40, 42.67, 41.03, 39.47, 37.99, 36.59,
-	35.26, 34.00, 32.80, 31.66, 30.58, 29.56, 28.58, 27.66, 26.78, 25.95,
-	25.16, 24.41, 23.70, 23.03, 22.39, 21.78, 21.21, 20.66, 20.15, 19.66,
-	19.20, 18.76, 18.34, 17.95, 17.58, 17.22, 16.89, 16.57, 16.27, 15.98,
-	15.71, 15.45, 15.21, 14.98, 14.76, 14.55, 14.35, 14.16, 13.98, 13.81,
+func pbClampIndex(i int) int {
+	if i < 0 {
+		return 0
+	}
+	if i >= pbDatasetPoints {
+		return pbDatasetPoints - 1
+	}
+	return i
 }
 
+// ---------------------------------------------------------------------------
+//  Benchmark dataset  teploprovodnost_svintsa_K_T.csv  (100 knots; W/(m*K))
+//  Generated verbatim from the CSV -- do not edit by hand.
+// ---------------------------------------------------------------------------
+
+// Temperatur_T_K  (K) -- non-uniform grid: i*10/99 rounded to 1 mK
+var pbDatasetT = [pbDatasetPoints]float64{
+	0.000, 0.101, 0.202, 0.303, 0.404, 0.505, 0.606, 0.707, 0.808, 0.909,
+	1.010, 1.111, 1.212, 1.313, 1.414, 1.515, 1.616, 1.717, 1.818, 1.919,
+	2.020, 2.121, 2.222, 2.323, 2.424, 2.525, 2.626, 2.727, 2.828, 2.929,
+	3.030, 3.131, 3.232, 3.333, 3.434, 3.535, 3.636, 3.737, 3.838, 3.939,
+	4.040, 4.141, 4.242, 4.343, 4.444, 4.545, 4.646, 4.747, 4.848, 4.949,
+	5.051, 5.152, 5.253, 5.354, 5.455, 5.556, 5.657, 5.758, 5.859, 5.960,
+	6.061, 6.162, 6.263, 6.364, 6.465, 6.566, 6.667, 6.768, 6.869, 6.970,
+	7.071, 7.172, 7.273, 7.374, 7.475, 7.576, 7.677, 7.778, 7.879, 7.980,
+	8.081, 8.182, 8.283, 8.384, 8.485, 8.586, 8.687, 8.788, 8.889, 8.990,
+	9.091, 9.192, 9.293, 9.394, 9.495, 9.596, 9.697, 9.798, 9.899, 10.000,
+}
+
+// Kn_Normalzustand_W_mK  (normal state, curve 1; maximum 126.04 at 2.222 K)
 var pbLambdaNTable = [pbDatasetPoints]float64{
-	0.00, 0.01, 0.02, 0.05, 0.09, 0.16, 0.25, 0.37, 0.52, 0.72,
-	0.95, 1.23, 1.57, 1.96, 2.41, 2.94, 3.53, 4.21, 4.96, 5.80,
-	6.73, 7.75, 8.87, 10.09, 11.42, 12.85, 14.40, 16.06, 17.84, 19.74,
-	21.76, 23.90, 26.17, 28.56, 31.08, 33.72, 36.49, 39.38, 42.41, 45.56,
-	48.84, 52.25, 55.79, 59.46, 63.25, 67.18, 62.00, 59.39, 56.90, 54.54,
-	52.30, 50.17, 48.14, 46.22, 44.40, 42.67, 41.03, 39.47, 37.99, 36.59,
-	35.26, 34.00, 32.80, 31.66, 30.58, 29.56, 28.58, 27.66, 26.78, 25.95,
-	25.16, 24.41, 23.70, 23.03, 22.39, 21.78, 21.21, 20.66, 20.15, 19.66,
-	19.20, 18.76, 18.34, 17.95, 17.58, 17.22, 16.89, 16.57, 16.27, 15.98,
-	15.71, 15.45, 15.21, 14.98, 14.76, 14.55, 14.35, 14.16, 13.98, 13.81,
+	0.000, 9.090, 18.180, 27.270, 36.360, 45.350, 52.420, 59.490, 66.570, 73.640,
+	80.610, 86.670, 92.730, 98.790, 104.850, 110.360, 112.740, 115.120, 117.500, 119.880,
+	122.260, 124.640, 126.040, 123.960, 121.880, 119.790, 117.710, 115.620, 113.540, 111.460,
+	109.050, 105.900, 102.740, 99.580, 96.430, 93.270, 90.110, 86.960, 83.900, 80.990,
+	78.090, 75.180, 72.280, 69.380, 66.470, 63.570, 61.070, 59.050, 57.030, 55.010,
+	53.190, 51.580, 49.960, 48.340, 46.730, 45.110, 43.490, 41.880, 40.260, 38.650,
+	37.390, 36.380, 35.370, 34.360, 33.350, 32.340, 31.330, 30.320, 29.310, 28.300,
+	27.290, 26.280, 25.450, 24.700, 23.940, 23.180, 22.420, 21.670, 20.910, 20.150,
+	19.680, 19.270, 18.870, 18.460, 18.060, 17.660, 17.250, 16.850, 16.440, 16.040,
+	15.730, 15.420, 15.120, 14.820, 14.520, 14.210, 13.910, 13.610, 13.300, 13.000,
+}
+
+// Ks_SupraleitenderZustand_W_mK  (superconducting state, curve 2; meets Kn at 4.646 K)
+var pbLambdaSCTable = [pbDatasetPoints]float64{
+	0.000, 0.100, 0.200, 0.300, 0.400, 0.520, 0.820, 1.120, 1.420, 1.730,
+	2.050, 2.560, 3.060, 3.570, 4.070, 4.640, 5.550, 6.450, 7.360, 8.270,
+	9.200, 10.210, 11.220, 12.230, 13.240, 14.300, 15.520, 16.730, 17.940, 19.150,
+	20.610, 22.630, 24.650, 26.670, 28.690, 30.920, 33.550, 36.170, 38.800, 41.420,
+	44.280, 47.480, 50.680, 53.880, 57.070, 60.270, 61.070, 59.050, 57.030, 55.010,
+	53.190, 51.580, 49.960, 48.340, 46.730, 45.110, 43.490, 41.880, 40.260, 38.650,
+	37.390, 36.380, 35.370, 34.360, 33.350, 32.340, 31.330, 30.320, 29.310, 28.300,
+	27.290, 26.280, 25.450, 24.700, 23.940, 23.180, 22.420, 21.670, 20.910, 20.150,
+	19.680, 19.270, 18.870, 18.460, 18.060, 17.660, 17.250, 16.850, 16.440, 16.040,
+	15.730, 15.420, 15.120, 14.820, 14.520, 14.210, 13.910, 13.610, 13.300, 13.000,
 }
 
 // pbSlopes holds the monotone-cubic (Fritsch-Carlson / PCHIP) node slopes.
@@ -168,22 +207,30 @@ func pbSign(v float64) float64 {
 	return 0
 }
 
+// pbBuildSlopes computes shape-preserving node slopes on the NON-uniform knot
+// grid pbDatasetT (weighted harmonic mean of the neighbouring secants, as in
+// Fritsch & Carlson / scipy PchipInterpolator).  The interpolant is monotone
+// between knots, so it can never overshoot the tabulated maximum or dip below
+// zero.
 func pbBuildSlopes(y *[pbDatasetPoints]float64) pbSlopes {
 	var d pbSlopes
 	const n = pbDatasetPoints
-	var m [n - 1]float64
+	var h, m [n - 1]float64
 	for i := 0; i < n-1; i++ {
-		m[i] = (y[i+1] - y[i]) / pbDatasetStepK
+		h[i] = pbDatasetT[i+1] - pbDatasetT[i]
+		m[i] = (y[i+1] - y[i]) / h[i]
 	}
 	for i := 1; i < n-1; i++ {
 		if m[i-1]*m[i] <= 0 {
 			d[i] = 0
-		} else {
-			d[i] = 2 * m[i-1] * m[i] / (m[i-1] + m[i])
+			continue
 		}
+		w1 := 2*h[i] + h[i-1]
+		w2 := h[i] + 2*h[i-1]
+		d[i] = (w1 + w2) / (w1/m[i-1] + w2/m[i])
 	}
-	end := func(m0, m1 float64) float64 {
-		t := (3*m0 - m1) / 2
+	edge := func(h0, h1, m0, m1 float64) float64 {
+		t := ((2*h0+h1)*m0 - h0*m1) / (h0 + h1)
 		if pbSign(t) != pbSign(m0) {
 			return 0
 		}
@@ -192,32 +239,37 @@ func pbBuildSlopes(y *[pbDatasetPoints]float64) pbSlopes {
 		}
 		return t
 	}
-	d[0] = end(m[0], m[1])
-	d[n-1] = end(m[n-2], m[n-3])
+	d[0] = edge(h[0], h[1], m[0], m[1])
+	d[n-1] = edge(h[n-2], h[n-3], m[n-2], m[n-3])
 	return d
 }
 
-// pbInterp evaluates a dataset column at temperature tK (clamped to the table).
+// pbInterp evaluates a dataset column at temperature tK (clamped to 0 ... 10 K).
 // At a knot the tabulated value is returned exactly.
 func pbInterp(y *[pbDatasetPoints]float64, d *pbSlopes, tK float64) float64 {
-	x := pbClamp(tK, 0, float64(pbDatasetPoints-1)*pbDatasetStepK) / pbDatasetStepK
-	i := int(math.Floor(x + pbEps))
+	t := pbClamp(tK, pbDatasetT[0], pbDatasetT[pbDatasetPoints-1])
+	// largest i with pbDatasetT[i] <= t
+	i := sort.SearchFloat64s(pbDatasetT[:], t+pbEps) - 1
+	if i < 0 {
+		i = 0
+	}
 	if i >= pbDatasetPoints-1 {
 		return y[pbDatasetPoints-1]
 	}
-	t := x - float64(i)
-	if t < pbEps {
+	if math.Abs(t-pbDatasetT[i]) < pbEps {
 		return y[i]
 	}
-	h := pbDatasetStepK
-	t2, t3 := t*t, t*t*t
-	h00 := 2*t3 - 3*t2 + 1
-	h10 := t3 - 2*t2 + t
-	h01 := -2*t3 + 3*t2
-	h11 := t3 - t2
+	h := pbDatasetT[i+1] - pbDatasetT[i]
+	s := (t - pbDatasetT[i]) / h
+	s2, s3 := s*s, s*s*s
+	h00 := 2*s3 - 3*s2 + 1
+	h10 := s3 - 2*s2 + s
+	h01 := -2*s3 + 3*s2
+	h11 := s3 - s2
 	return h00*y[i] + h10*h*d[i] + h01*y[i+1] + h11*h*d[i+1]
 }
 
+// Kn (normal state) and Ks (superconducting state) -- each uses ONLY its own column.
 func pbLambdaSC(tK float64) float64 { return pbInterp(&pbLambdaSCTable, &pbSlopesSC, tK) }
 func pbLambdaN(tK float64) float64  { return pbInterp(&pbLambdaNTable, &pbSlopesN, tK) }
 
@@ -226,15 +278,19 @@ func pbLambdaN(tK float64) float64  { return pbInterp(&pbLambdaNTable, &pbSlopes
 // ---------------------------------------------------------------------------
 
 func pbCriticalFieldOe(tK float64) float64 {
-	if tK >= pbTcK {
+	if tK >= pbTransitionK {
 		return 0
 	}
-	r := math.Max(0, tK) / pbTcK
+	r := math.Max(0, tK) / pbTransitionK
 	return hc0Oe * (1 - r*r)
 }
 
+// pbIsSuperconducting: superconducting only below the transition point AND with
+// the applied field below Hc(T).  H = 0 -> SC for T < 4.646 K (curve 2);
+// H = 300 Oe >= Hc(T) for every T -> normal over the whole range (curve 1).
+// Above 4.646 K the Ks and Kn columns coincide, so the switch is continuous.
 func pbIsSuperconducting(tK, fieldOe float64) bool {
-	return tK < pbTcK && fieldOe < pbCriticalFieldOe(tK)
+	return tK < pbTransitionK && fieldOe < pbCriticalFieldOe(tK)
 }
 
 func stateLabel(sc bool) string {
@@ -312,8 +368,9 @@ func pbComponents(tK float64, sc bool) (le, lp, rhoEffOhmM float64) {
 	le = ln
 	if sc {
 		total = pbLambdaSC(tK)
-		le = ln * geilikmanKresinRatio(tK, pbTcK)
+		le = ln * geilikmanKresinRatio(tK, pbTransitionK)
 	}
+	le = math.Min(le, total)
 	lp = math.Max(0, total-le)
 	if ln > 0 {
 		rhoEffOhmM = lorenzNumber * tK / ln
@@ -349,13 +406,17 @@ func pbDeltaFrac(i int) float64 {
 	return pbDeltaFracMin + pbDeltaFracSpan*(x-math.Floor(x))
 }
 
+// pbIndexForT returns the index of the dataset knot nearest to tK.
 func pbIndexForT(tK float64) int {
-	i := int(math.Round((tK - pbSweepStartK) / pbSweepStepK))
-	if i < 0 {
+	i := sort.SearchFloat64s(pbDatasetT[:], tK)
+	if i <= 0 {
 		return 0
 	}
-	if i >= pbSweepPoints {
-		return pbSweepPoints - 1
+	if i >= pbDatasetPoints {
+		return pbDatasetPoints - 1
+	}
+	if tK-pbDatasetT[i-1] <= pbDatasetT[i]-tK {
+		return i - 1
 	}
 	return i
 }
@@ -765,14 +826,11 @@ func (sim *ThermalSimulator) buildFrame() pbFrame {
 }
 
 // emitCurveData serves the benchmark curves (and the curve of the current field
-// setting) on the requested temperature grid -- default: the 0.1 K dataset grid.
+// setting) on the requested temperature grid -- default: the 100 CSV knots.
 func (sim *ThermalSimulator) emitCurveData(cmd pbCommand) {
 	xs := cmd.Temperatures
 	if len(xs) == 0 {
-		xs = make([]float64, pbDatasetPoints)
-		for i := range xs {
-			xs[i] = float64(i) * pbDatasetStepK
-		}
+		xs = append([]float64(nil), pbDatasetT[:]...)
 	}
 	if len(xs) > pbMaxCurveXs {
 		xs = xs[:pbMaxCurveXs]
