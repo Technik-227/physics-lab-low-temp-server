@@ -43,8 +43,6 @@ type commandFlusher interface {
 
 var _ simulator.LabSimulator = (*simulator.SchubnikovSimulator)(nil)
 
-// Compile-time checks: the thermal-conductivity simulator (Lab 2, lead) speaks the
-// same optional extension protocol as the other labs.
 var (
 	_ simulator.LabSimulator = (*simulator.ThermalSimulator)(nil)
 	_ eventDrainer           = (*simulator.ThermalSimulator)(nil)
@@ -57,7 +55,7 @@ func main() {
 	mux := http.NewServeMux()
 
 	routes := map[string]newSimFunc{
-		"/ws/thermal":     simulator.NewThermalSimulator, // Pb: lambda(T), normal vs superconducting
+		"/ws/thermal":     simulator.NewThermalSimulator, 
 		"/ws/pressure":    simulator.NewPressureSimulator,
 		"/ws/field":       simulator.NewFieldSimulator,
 		"/ws/fluctuation": simulator.NewFluctuationSimulator,
