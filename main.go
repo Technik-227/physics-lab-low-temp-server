@@ -2,9 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"physics-lab-server/simulator"
@@ -25,11 +28,72 @@ const (
 	inboundQueueSize = 128
 )
 
+// ALLOWED_ORIGINS is a comma separated list of browser origins that may open a
+// WebSocket, e.g. "https://lab.example.com,http://localhost:5173". "*" or an
+// empty value allows every origin (development default). Requests without an
+// Origin header (curl, native clients) and same-origin requests always pass.
+const envAllowedOrigins = "ALLOWED_ORIGINS"
+
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
-	CheckOrigin:     func(r *http.Request) bool { return true },
+	CheckOrigin:     checkOrigin(parseOrigins(os.Getenv(envAllowedOrigins))),
 }
+
+func parseOrigins(csv string) []string {
+	var out []string
+	for _, o := range strings.Split(csv, ",") {
+		o = strings.TrimRight(strings.TrimSpace(o), "/")
+		if o != "" {
+			out = append(out, strings.ToLower(o))
+		}
+	}
+	return out
+}
+
+func checkOrigin(allowed []string) func(*http.Request) bool {
+	allowAll := len(allowed) == 0
+	for _, a := range allowed {
+		if a == "*" {
+			allowAll = true
+		}
+	}
+	return func(r *http.Request) bool {
+		if allowAll {
+			return true
+		}
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return true
+		}
+		if u, err := url.Parse(origin); err == nil && strings.EqualFold(u.Host, r.Host) {
+			return true // same origin
+		}
+		o := strings.ToLower(strings.TrimRight(origin, "/"))
+		for _, a := range allowed {
+			if a == o {
+				return true
+			}
+		}
+		log.Printf("rejecting websocket from origin %q (allowed: %v)", origin, allowed)
+		return false
+	}
+}
+
+// serverError is the generic "your message was not understood" reply sent by
+// the transport layer. Lab simulators may emit their own ERROR events with the
+// same shape (see simulator.FieldError).
+type serverError struct {
+	Type    string `json:"type"` // always "ERROR"
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+const (
+	errBadMessage  = "BAD_MESSAGE"
+	errMissingType = "MISSING_TYPE"
+	errInternal    = "INTERNAL"
+)
 
 type newSimFunc func() simulator.LabSimulator
 
@@ -43,6 +107,12 @@ type commandFlusher interface {
 
 var _ simulator.LabSimulator = (*simulator.SchubnikovSimulator)(nil)
 
+// Lab No 4 (/ws/field): streams MEASUREMENT events through DrainEvents.
+var (
+	_ simulator.LabSimulator = (*simulator.FieldSimulator)(nil)
+	_ eventDrainer           = (*simulator.FieldSimulator)(nil)
+)
+
 var (
 	_ simulator.LabSimulator = (*simulator.ThermalSimulator)(nil)
 	_ eventDrainer           = (*simulator.ThermalSimulator)(nil)
@@ -51,41 +121,58 @@ var (
 
 func newSchubnikov() simulator.LabSimulator { return simulator.NewSchubnikovSimulator() }
 
-func main() {
-	mux := http.NewServeMux()
+var routes = map[string]newSimFunc{
+	"/ws/thermal":     simulator.NewThermalSimulator,
+	"/ws/pressure":    simulator.NewPressureSimulator,
+	"/ws/field":       simulator.NewFieldSimulator,
+	"/ws/fluctuation": simulator.NewFluctuationSimulator,
+	"/ws/yprbco":      simulator.NewYPrBCOSimulator,
+	"/ws/schubnikov":  newSchubnikov,
+}
 
-	routes := map[string]newSimFunc{
-		"/ws/thermal":     simulator.NewThermalSimulator, 
-		"/ws/pressure":    simulator.NewPressureSimulator,
-		"/ws/field":       simulator.NewFieldSimulator,
-		"/ws/fluctuation": simulator.NewFluctuationSimulator,
-		"/ws/yprbco":      simulator.NewYPrBCOSimulator,
-		"/ws/schubnikov":  newSchubnikov,
-	}
+func newMux() *http.ServeMux {
+	mux := http.NewServeMux()
 	for path, newSim := range routes {
 		mux.HandleFunc(path, wsHandler(newSim))
 	}
-
 	mux.HandleFunc("/ws", wsHandler(simulator.NewYPrBCOSimulator))
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	return mux
+}
 
-	port := os.Getenv("PORT")
+func listenAddr() string {
+	port := strings.TrimPrefix(strings.TrimSpace(os.Getenv("PORT")), ":")
 	if port == "" {
 		port = "8080"
 	}
+	return ":" + port
+}
 
-	addr := ":" + port
+func main() {
+	addr := listenAddr()
+	port := strings.TrimPrefix(addr, ":")
 	log.Printf("labs-server listening on %s", addr)
 	for path := range routes {
 		log.Printf("  ws://localhost:%s%s", port, path)
 	}
 	log.Printf("  ws://localhost:%s/ws (default -> yprbco)", port)
+	log.Printf("field lab dataset: %s", simulator.FieldDatasetSummary())
+	if o := os.Getenv(envAllowedOrigins); o == "" {
+		log.Printf("%s not set: accepting WebSocket connections from any origin", envAllowedOrigins)
+	} else {
+		log.Printf("%s=%s", envAllowedOrigins, o)
+	}
 
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           newMux(),
+		ReadHeaderTimeout: 10 * time.Second, // slow-loris guard; hijacked WS conns are unaffected
+	}
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("server error: %v", err)
 	}
 }
@@ -94,9 +181,12 @@ func wsHandler(newSim newSimFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
-			log.Printf("upgrade error: %v", err)
+			// Upgrade has already written the HTTP error response.
+			log.Printf("upgrade error on %s from %s: %v", r.URL.Path, r.RemoteAddr, err)
 			return
 		}
+		log.Printf("ws open  %s from %s", r.URL.Path, r.RemoteAddr)
+		defer log.Printf("ws close %s from %s", r.URL.Path, r.RemoteAddr)
 		handleConnection(conn, newSim())
 	}
 }
@@ -123,12 +213,33 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 	pinger := time.NewTicker(pingPeriod)
 	defer pinger.Stop()
 
+	// replies collects transport-level errors produced while dispatching; they
+	// are written by this goroutine only (gorilla allows a single writer).
+	var replies []any
+	dispatch := func(raw json.RawMessage) {
+		if e := dispatchMessage(sim, raw); e != nil {
+			replies = append(replies, e)
+		}
+	}
+	flushReplies := func() error {
+		for _, r := range replies {
+			if err := writeJSON(conn, r); err != nil {
+				return err
+			}
+		}
+		replies = replies[:0]
+		return nil
+	}
+
 	for {
 		select {
 		case raw := <-msgCh:
-			dispatchMessage(sim, raw)
-			drainInbound(sim, msgCh)
+			dispatch(raw)
+			drainInbound(msgCh, dispatch)
 
+			if err := flushReplies(); err != nil {
+				return
+			}
 			if err := flushCommands(conn, sim); err != nil {
 				return
 			}
@@ -137,7 +248,7 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 			}
 
 		case <-ticker.C:
-			drainInbound(sim, msgCh)
+			drainInbound(msgCh, dispatch)
 
 			now := time.Now()
 			dt := now.Sub(lastTick).Seconds()
@@ -148,6 +259,9 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 				dt = maxFrameDtS
 			}
 
+			if err := flushReplies(); err != nil {
+				return
+			}
 			frame, send := sim.Tick(dt)
 			if send {
 				if err := writeJSON(conn, frame); err != nil {
@@ -177,11 +291,11 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 	}
 }
 
-func drainInbound(sim simulator.LabSimulator, msgCh <-chan json.RawMessage) {
+func drainInbound(msgCh <-chan json.RawMessage, dispatch func(json.RawMessage)) {
 	for i := 0; i < inboundQueueSize; i++ {
 		select {
 		case raw := <-msgCh:
-			dispatchMessage(sim, raw)
+			dispatch(raw)
 		default:
 			return
 		}
@@ -217,10 +331,15 @@ func writeJSON(conn *websocket.Conn, v any) error {
 	return conn.WriteJSON(v)
 }
 
-func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) {
+// dispatchMessage routes one inbound frame to the simulator. The command name
+// is taken from "type", falling back to "action", "event" or "cmd". It returns
+// a non-nil *serverError when the frame itself could not be understood, so the
+// client learns about it instead of the message vanishing silently.
+func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) (reply *serverError) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("recovered from panic while handling message: %v", r)
+			reply = &serverError{Type: "ERROR", Code: errInternal, Message: "internal error while handling message"}
 		}
 	}()
 
@@ -232,7 +351,7 @@ func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) {
 	}
 	if err := json.Unmarshal(raw, &head); err != nil {
 		log.Printf("dropping malformed inbound message: %v", err)
-		return
+		return &serverError{Type: "ERROR", Code: errBadMessage, Message: fmt.Sprintf("message is not a JSON object with a string command: %v", err)}
 	}
 
 	msgType := head.Type
@@ -243,10 +362,11 @@ func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) {
 		msgType = alt
 	}
 	if msgType == "" {
-		return
+		return &serverError{Type: "ERROR", Code: errMissingType, Message: `message has none of "type", "action", "event", "cmd"`}
 	}
 
 	sim.HandleMessage(msgType, raw)
+	return nil
 }
 
 func readPump(conn *websocket.Conn, msgCh chan<- json.RawMessage, errCh chan<- error, done <-chan struct{}) {
