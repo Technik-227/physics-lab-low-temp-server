@@ -25,6 +25,10 @@ import (
 //	CMD_START_SWEEP                         {fromK, toK, rateKmin, fieldOe?, angleDeg?}
 //	CMD_STOP
 //	CMD_MEASURE                             -> one MEASUREMENT event at the current T
+//	CMD_LOAD_CURVE                          {fieldOe?, angleDeg? | anglesDeg?, fromK?, toK?, stepK?}
+//	                                        -> a whole rho(T) curve per angle as MEASUREMENT
+//	                                           events (source "curve"), instantly. The live
+//	                                           conditions of the simulator are NOT changed.
 
 const (
 	fieldPhaseIdle     = "IDLE"
@@ -50,6 +54,7 @@ const (
 	fieldDefaultSweepToK   = 80.0
 	fieldDefaultSweepRate  = 2.0 // K/min
 	fieldMinSweepRate      = 0.1
+	fieldMaxSweepRate      = 60.0 // K/min
 
 	// During a sweep one MEASUREMENT is emitted per step, at exact multiples
 	// of the step counted from the sweep start (130.0, 129.5, 129.0, ...).
@@ -60,6 +65,12 @@ const (
 
 	// half-width of the central difference used for d(rho)/dT.
 	fieldDerivHalfWindowK = 0.5
+
+	// CMD_LOAD_CURVE limits: a request can emit at most
+	// fieldLoadMaxAngles * (range / fieldLoadMinStepK) events.
+	fieldLoadMaxAngles = 16
+	fieldLoadMinStepK  = 0.25
+	fieldLoadMaxStepK  = 5.0
 )
 
 // FieldFrame is the 60 Hz telemetry frame.
@@ -115,6 +126,10 @@ type fieldCommand struct {
 	FromK    *float64 `json:"fromK"`
 	ToK      *float64 `json:"toK"`
 	RateKmin *float64 `json:"rateKmin"`
+
+	// CMD_LOAD_CURVE only.
+	AnglesDeg []float64 `json:"anglesDeg"`
+	StepK     *float64  `json:"stepK"`
 }
 
 type FieldSimulator struct {
@@ -235,7 +250,7 @@ func (sim *FieldSimulator) HandleMessage(msgType string, raw json.RawMessage) {
 			sim.sweepToK = fieldClamp(*cmd.ToK, fieldTempMinK, fieldTempMaxK)
 		}
 		if cmd.RateKmin != nil {
-			sim.sweepRateKmin = math.Max(fieldMinSweepRate, *cmd.RateKmin)
+			sim.sweepRateKmin = fieldClamp(*cmd.RateKmin, fieldMinSweepRate, fieldMaxSweepRate)
 		}
 		sim.temperatureK = sim.sweepFromK
 		sim.targetTempK = sim.sweepToK
@@ -251,6 +266,13 @@ func (sim *FieldSimulator) HandleMessage(msgType string, raw json.RawMessage) {
 	case "MEASURE":
 		sim.emitMeasurementAt(sim.temperatureK, "manual")
 
+	case "LOAD_CURVE":
+		if sweeping {
+			sim.emitError(FieldErrBusySweeping, name, "curves cannot be loaded during a sweep; send STOP first")
+			return
+		}
+		sim.loadCurves(name, cmd)
+
 	default:
 		sim.emitError(FieldErrUnknownCommand, name, "unknown command "+strconv.Quote(msgType))
 	}
@@ -261,7 +283,13 @@ func (sim *FieldSimulator) emitError(code, cmd, message string) {
 }
 
 func (sim *FieldSimulator) emitMeasurementAt(tempK float64, source string) {
-	rho := sim.table.rho(tempK, sim.fieldOe, sim.angleDeg)
+	sim.emitMeasurementFor(tempK, sim.fieldOe, sim.angleDeg, source)
+}
+
+// emitMeasurementFor reads rho for explicit conditions, so a curve can be
+// produced for any (H, alpha) without touching the live simulator state.
+func (sim *FieldSimulator) emitMeasurementFor(tempK, fieldOe, angleDeg float64, source string) {
+	rho := sim.table.rho(tempK, fieldOe, angleDeg)
 	sim.seq++
 	sim.events = append(sim.events, FieldMeasurement{
 		Type:              "MEASUREMENT",
@@ -269,11 +297,70 @@ func (sim *FieldSimulator) emitMeasurementAt(tempK float64, source string) {
 		Seq:               sim.seq,
 		TimeS:             sim.timeS,
 		TemperatureK:      tempK,
-		FieldOe:           sim.fieldOe,
-		AngleDeg:          sim.angleDeg,
+		FieldOe:           fieldOe,
+		AngleDeg:          angleDeg,
 		ResistivityuOhmCm: rho,
 		IsSuperconducting: rho < fieldScThresholdUOhmCm,
 	})
+}
+
+// loadCurves emits one complete rho(T) curve per requested angle. Missing
+// parameters fall back to the live conditions and to the sweep window.
+func (sim *FieldSimulator) loadCurves(name string, cmd fieldCommand) {
+	field := sim.fieldOe
+	if cmd.FieldOe != nil {
+		field = fieldClamp(*cmd.FieldOe, fieldMinOe, fieldMaxOe)
+	}
+
+	angles := []float64{sim.angleDeg}
+	switch {
+	case len(cmd.AnglesDeg) > fieldLoadMaxAngles:
+		sim.emitError(FieldErrInvalidParam, name, "anglesDeg holds at most "+strconv.Itoa(fieldLoadMaxAngles)+" values")
+		return
+	case len(cmd.AnglesDeg) > 0:
+		angles = make([]float64, len(cmd.AnglesDeg))
+		for i, a := range cmd.AnglesDeg {
+			angles[i] = fieldClamp(a, fieldAngleMinDeg, fieldAngleMaxDeg)
+		}
+	case cmd.AngleDeg != nil:
+		angles = []float64{fieldClamp(*cmd.AngleDeg, fieldAngleMinDeg, fieldAngleMaxDeg)}
+	}
+
+	from, to := sim.sweepFromK, sim.sweepToK
+	if cmd.FromK != nil {
+		from = fieldClamp(*cmd.FromK, fieldTempMinK, fieldTempMaxK)
+	}
+	if cmd.ToK != nil {
+		to = fieldClamp(*cmd.ToK, fieldTempMinK, fieldTempMaxK)
+	}
+	step := fieldSampleStepK
+	if cmd.StepK != nil {
+		step = fieldClamp(*cmd.StepK, fieldLoadMinStepK, fieldLoadMaxStepK)
+	}
+
+	grid := fieldTempGrid(from, to, step)
+	for _, a := range angles {
+		for _, t := range grid {
+			sim.emitMeasurementFor(t, field, a, "curve")
+		}
+	}
+}
+
+// fieldTempGrid lists from, from±step, ... and always ends exactly on "to".
+func fieldTempGrid(from, to, step float64) []float64 {
+	dir := 1.0
+	if to < from {
+		dir = -1.0
+	}
+	n := int(math.Floor(math.Abs(to-from)/step + 1e-9))
+	out := make([]float64, 0, n+2)
+	for i := 0; i <= n; i++ {
+		out = append(out, from+dir*float64(i)*step)
+	}
+	if math.Abs(out[len(out)-1]-to) > 1e-6 {
+		out = append(out, to)
+	}
+	return out
 }
 
 // DrainEvents is picked up by main.go's eventDrainer hook.

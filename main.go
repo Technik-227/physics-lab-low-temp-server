@@ -87,6 +87,7 @@ type serverError struct {
 	Type    string `json:"type"` // always "ERROR"
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	Cmd     string `json:"cmd,omitempty"` // command name as received, when known
 }
 
 const (
@@ -248,7 +249,9 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 			}
 
 		case <-ticker.C:
-			drainInbound(msgCh, dispatch)
+			// Commands picked up here (the select may prefer the ticker while
+			// messages are queued) get the same flushing as in the branch above.
+			dispatched := drainInbound(msgCh, dispatch)
 
 			now := time.Now()
 			dt := now.Sub(lastTick).Seconds()
@@ -261,6 +264,11 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 
 			if err := flushReplies(); err != nil {
 				return
+			}
+			if dispatched > 0 {
+				if err := flushCommands(conn, sim); err != nil {
+					return
+				}
 			}
 			frame, send := sim.Tick(dt)
 			if send {
@@ -291,15 +299,19 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 	}
 }
 
-func drainInbound(msgCh <-chan json.RawMessage, dispatch func(json.RawMessage)) {
-	for i := 0; i < inboundQueueSize; i++ {
+// drainInbound dispatches every queued message (at most inboundQueueSize) and
+// reports how many it handled.
+func drainInbound(msgCh <-chan json.RawMessage, dispatch func(json.RawMessage)) int {
+	n := 0
+	for ; n < inboundQueueSize; n++ {
 		select {
 		case raw := <-msgCh:
 			dispatch(raw)
 		default:
-			return
+			return n
 		}
 	}
+	return n
 }
 
 func flushCommands(conn *websocket.Conn, sim simulator.LabSimulator) error {
@@ -336,10 +348,11 @@ func writeJSON(conn *websocket.Conn, v any) error {
 // a non-nil *serverError when the frame itself could not be understood, so the
 // client learns about it instead of the message vanishing silently.
 func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) (reply *serverError) {
+	var msgType string
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("recovered from panic while handling message: %v", r)
-			reply = &serverError{Type: "ERROR", Code: errInternal, Message: "internal error while handling message"}
+			reply = &serverError{Type: "ERROR", Code: errInternal, Message: "internal error while handling message", Cmd: msgType}
 		}
 	}()
 
@@ -354,7 +367,7 @@ func dispatchMessage(sim simulator.LabSimulator, raw json.RawMessage) (reply *se
 		return &serverError{Type: "ERROR", Code: errBadMessage, Message: fmt.Sprintf("message is not a JSON object with a string command: %v", err)}
 	}
 
-	msgType := head.Type
+	msgType = head.Type
 	for _, alt := range []string{head.Action, head.Event, head.Cmd} {
 		if msgType != "" {
 			break
