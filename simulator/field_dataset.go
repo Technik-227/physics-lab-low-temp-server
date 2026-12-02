@@ -110,6 +110,9 @@ func (t *fieldRhoTable) interp(curve int, tempK float64) float64 {
 		return math.Max(0, ys[n-1]+slope*(tempK-t.temps[n-1]))
 	}
 	i := sort.SearchFloat64s(t.temps, tempK) // first index with temps[i] >= tempK, i >= 1 here
+	if t.temps[i] == tempK {
+		return ys[i] // on a grid point: the tabulated value itself, not y0 + 1*(y1-y0)
+	}
 	f := (tempK - t.temps[i-1]) / (t.temps[i] - t.temps[i-1])
 	return ys[i-1] + f*(ys[i]-ys[i-1])
 }
@@ -130,15 +133,23 @@ func (t *fieldRhoTable) interpAngle(angleDeg, tempK float64) float64 {
 }
 
 // rho is the sample resistivity (uOhm*cm) for the given conditions. It is
-// exact at every tabulated condition (H = 0; H = 15 kOe at the 8 angles).
+// exact at every tabulated condition: H = 0 returns curve 1, H = 15 kOe returns
+// the curve of the requested alpha (curves 2..9, no blending with curve 1).
 // In between, alpha is interpolated linearly between neighbouring curves and
 // H linearly between the H = 0 curve and the 15 kOe curve.
+//
+// Note that alpha only has an effect for H > 0: at H = 0 every alpha gives
+// curve 1. The simulator therefore never leaves a selected angle at H = 0
+// (see FieldSimulator.applyConditions / fieldEffectiveField).
 func (t *fieldRhoTable) rho(tempK, fieldOe, angleDeg float64) float64 {
-	base := t.interp(0, tempK)
 	f := fieldClamp(fieldOe/fieldRefOe, 0, 1)
 	if f == 0 {
-		return base
+		return t.interp(0, tempK)
 	}
+	if f == 1 { // tabulated field: the alpha curve itself, bit-exact
+		return math.Max(0, t.interpAngle(angleDeg, tempK))
+	}
+	base := t.interp(0, tempK)
 	return math.Max(0, base+f*(t.interpAngle(angleDeg, tempK)-base))
 }
 
@@ -156,6 +167,83 @@ func (t *fieldRhoTable) transitionK(fieldOe, angleDeg float64) float64 {
 		prev = cur
 	}
 	return bestT
+}
+
+// ── upper saddle point ─────────────────────────────────────────────────────
+// Port of detectUpperSaddle() in src/curveAnalysis.js (the function the chart
+// marker and the highlighted table row both use), applied to the dataset grid
+// of one (H, alpha) condition. The server sends the result in every telemetry
+// frame as information / cross-check; the UI detects the saddle itself from the
+// points of a run, so a half-recorded curve never shows a premature marker.
+//
+//	s_max   steepest segment slope of the curve
+//	s_n     normal-state slope: median segment slope of the upper half of the
+//	        range above the steepest segment
+//	saddle  first point above the steepest segment whose outgoing segment slope
+//	        is <= s_n + fieldSaddleFraction * (s_max - s_n)
+const (
+	fieldSaddleFraction  = 0.1
+	fieldSaddleMinRatio  = 4.0 // s_max must be at least this many times s_n
+	fieldSaddleMinPoints = 8
+	fieldSaddleMinAbove  = 4 // segments needed above the steepest one
+)
+
+type fieldSaddle struct {
+	TempK float64
+	Rho   float64
+}
+
+func fieldMedian(v []float64) float64 {
+	c := append([]float64(nil), v...)
+	sort.Float64s(c)
+	m := len(c) >> 1
+	if len(c)%2 == 1 {
+		return c[m]
+	}
+	return 0.5 * (c[m-1] + c[m])
+}
+
+// upperSaddle returns the upper saddle point of the rho(T) curve for the given
+// conditions on the dataset grid, or ok = false when the curve has none (e.g.
+// no transition).
+func (t *fieldRhoTable) upperSaddle(fieldOe, angleDeg float64) (fieldSaddle, bool) {
+	n := len(t.temps)
+	if n < fieldSaddleMinPoints {
+		return fieldSaddle{}, false
+	}
+	ys := make([]float64, n)
+	for i, T := range t.temps {
+		ys[i] = t.rho(T, fieldOe, angleDeg)
+	}
+	seg := make([]float64, n-1)
+	jMax := 0
+	for j := 0; j < n-1; j++ {
+		if dx := t.temps[j+1] - t.temps[j]; dx > 0 {
+			seg[j] = (ys[j+1] - ys[j]) / dx
+		}
+		if seg[j] > seg[jMax] {
+			jMax = j
+		}
+	}
+	sMax := seg[jMax]
+	if !(sMax > 0) || jMax < 1 { // no rise, or its low-T side is not recorded
+		return fieldSaddle{}, false
+	}
+	above := seg[jMax+1:]
+	if len(above) < fieldSaddleMinAbove {
+		return fieldSaddle{}, false
+	}
+	sNormal := math.Max(0, fieldMedian(above[len(above)>>1:]))
+	if sMax < fieldSaddleMinRatio*math.Max(sNormal, 1e-12) {
+		return fieldSaddle{}, false
+	}
+	limit := sNormal + fieldSaddleFraction*(sMax-sNormal)
+	for k := jMax + 1; k < n-2; k++ {
+		if seg[k] <= limit {
+			return fieldSaddle{TempK: t.temps[k], Rho: ys[k]}, true
+		}
+	}
+	return fieldSaddle{}, false
 }
 
 func fieldClamp(v, lo, hi float64) float64 {
