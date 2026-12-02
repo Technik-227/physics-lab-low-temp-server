@@ -23,11 +23,15 @@ import (
 //	CMD_SET_ANGLE                           {angleDeg}
 //	CMD_SET_TEMPERATURE                     {targetTK}
 //	CMD_START_SWEEP                         {fromK, toK, rateKmin, fieldOe?, angleDeg?}
+//	                                        -> one MEASUREMENT per point of the 100-point
+//	                                           dataset grid (87.0 .. 136.8 K) inside the window,
+//	                                           emitted when the ramp passes that temperature.
 //	CMD_STOP
 //	CMD_MEASURE                             -> one MEASUREMENT event at the current T
 //	CMD_LOAD_CURVE                          {fieldOe?, angleDeg? | anglesDeg?, fromK?, toK?, stepK?}
 //	                                        -> a whole rho(T) curve per angle as MEASUREMENT
-//	                                           events (source "curve"), instantly. The live
+//	                                           events (source "curve"), instantly. Without stepK
+//	                                           the 100-point dataset grid is used. The live
 //	                                           conditions of the simulator are NOT changed.
 
 const (
@@ -50,14 +54,20 @@ const (
 	fieldTempMaxK     = 140.0
 	fieldDefaultTempK = 130.0
 
-	fieldDefaultSweepFromK = 130.0
-	fieldDefaultSweepToK   = 80.0
-	fieldDefaultSweepRate  = 2.0 // K/min
-	fieldMinSweepRate      = 0.1
-	fieldMaxSweepRate      = 60.0 // K/min
+	// The default sweep window is exactly the 100-point dataset grid
+	// (fieldRawRows: 87.0 .. 136.8 K), cooling from the top.
+	fieldDefaultSweepFromK = 136.8
+	fieldDefaultSweepToK   = 87.0
 
-	// During a sweep one MEASUREMENT is emitted per step, at exact multiples
-	// of the step counted from the sweep start (130.0, 129.5, 129.0, ...).
+	// Virtual-lab time is accelerated: 150 K/min registers the 100 points of the
+	// default window in about 20 s (~5 points/s), the maximum (600 K/min) in 5 s.
+	fieldDefaultSweepRate = 150.0 // K/min
+	fieldMinSweepRate     = 0.5
+	fieldMaxSweepRate     = 600.0 // K/min
+
+	// Step of the fallback grid, used only when a sweep window holds fewer than
+	// two points of the dataset grid. Normal sweeps and curve loads sample the
+	// dataset grid itself (see fieldRhoTable.gridBetween).
 	fieldSampleStepK = 0.5
 
 	// rho below this counts as the superconducting state (uOhm*cm).
@@ -98,6 +108,7 @@ type FieldMeasurement struct {
 	FieldOe           float64 `json:"fieldOe"`
 	AngleDeg          float64 `json:"angleDeg"`
 	ResistivityuOhmCm float64 `json:"resistivityuOhmCm"`
+	DRhoDT            float64 `json:"dRhoDT"` // uOhm*cm/K, same central difference as the frame
 	IsSuperconducting bool    `json:"isSuperconducting"`
 }
 
@@ -144,8 +155,12 @@ type FieldSimulator struct {
 	sweepFromK    float64
 	sweepToK      float64
 	sweepRateKmin float64
-	lastLoggedK   float64
 	tcPeakK       float64
+
+	// sweepGrid lists the temperatures registered during the running sweep, in
+	// sweep order; sweepNext is the index of the next one to emit.
+	sweepGrid []float64
+	sweepNext int
 
 	seq    int
 	events []any
@@ -254,10 +269,14 @@ func (sim *FieldSimulator) HandleMessage(msgType string, raw json.RawMessage) {
 		}
 		sim.temperatureK = sim.sweepFromK
 		sim.targetTempK = sim.sweepToK
-		sim.lastLoggedK = sim.sweepFromK
 		sim.timeS = 0
+		sim.sweepGrid = sim.table.gridBetween(sim.sweepFromK, sim.sweepToK)
+		if len(sim.sweepGrid) < 2 {
+			sim.sweepGrid = fieldTempGrid(sim.sweepFromK, sim.sweepToK, fieldSampleStepK)
+		}
+		sim.sweepNext = 0
 		sim.phase = fieldPhaseSweeping
-		sim.emitMeasurementAt(sim.sweepFromK, "sweep")
+		sim.emitDueSweepPoints() // a grid point at the start temperature is taken at once
 
 	case "STOP":
 		sim.phase = fieldPhaseIdle
@@ -290,6 +309,8 @@ func (sim *FieldSimulator) emitMeasurementAt(tempK float64, source string) {
 // produced for any (H, alpha) without touching the live simulator state.
 func (sim *FieldSimulator) emitMeasurementFor(tempK, fieldOe, angleDeg float64, source string) {
 	rho := sim.table.rho(tempK, fieldOe, angleDeg)
+	h := fieldDerivHalfWindowK
+	dRho := (sim.table.rho(tempK+h, fieldOe, angleDeg) - sim.table.rho(tempK-h, fieldOe, angleDeg)) / (2 * h)
 	sim.seq++
 	sim.events = append(sim.events, FieldMeasurement{
 		Type:              "MEASUREMENT",
@@ -300,8 +321,27 @@ func (sim *FieldSimulator) emitMeasurementFor(tempK, fieldOe, angleDeg float64, 
 		FieldOe:           fieldOe,
 		AngleDeg:          angleDeg,
 		ResistivityuOhmCm: rho,
+		DRhoDT:            dRho,
 		IsSuperconducting: rho < fieldScThresholdUOhmCm,
 	})
+}
+
+// emitDueSweepPoints emits every grid point the ramp has reached or passed
+// since the last call, in sweep order. A fast ramp may pass several points
+// within one frame; all of them are emitted, none is skipped.
+func (sim *FieldSimulator) emitDueSweepPoints() {
+	dir := 1.0
+	if sim.sweepToK < sim.sweepFromK {
+		dir = -1.0
+	}
+	for sim.sweepNext < len(sim.sweepGrid) {
+		g := sim.sweepGrid[sim.sweepNext]
+		if dir*(sim.temperatureK-g) < -1e-9 {
+			return
+		}
+		sim.emitMeasurementAt(g, "sweep")
+		sim.sweepNext++
+	}
 }
 
 // loadCurves emits one complete rho(T) curve per requested angle. Missing
@@ -333,12 +373,14 @@ func (sim *FieldSimulator) loadCurves(name string, cmd fieldCommand) {
 	if cmd.ToK != nil {
 		to = fieldClamp(*cmd.ToK, fieldTempMinK, fieldTempMaxK)
 	}
-	step := fieldSampleStepK
+	// Default: the 100-point dataset grid. An explicit stepK asks for a
+	// uniform grid instead.
+	var grid []float64
 	if cmd.StepK != nil {
-		step = fieldClamp(*cmd.StepK, fieldLoadMinStepK, fieldLoadMaxStepK)
+		grid = fieldTempGrid(from, to, fieldClamp(*cmd.StepK, fieldLoadMinStepK, fieldLoadMaxStepK))
+	} else if grid = sim.table.gridBetween(from, to); len(grid) < 2 {
+		grid = fieldTempGrid(from, to, fieldSampleStepK)
 	}
-
-	grid := fieldTempGrid(from, to, step)
 	for _, a := range angles {
 		for _, t := range grid {
 			sim.emitMeasurementFor(t, field, a, "curve")
@@ -384,21 +426,12 @@ func (sim *FieldSimulator) Tick(dt float64) (any, bool) {
 			sim.temperatureK = sim.sweepToK
 		}
 
-		for dir*(sim.temperatureK-(sim.lastLoggedK+dir*fieldSampleStepK)) >= -1e-9 {
-			sim.lastLoggedK += dir * fieldSampleStepK
-			if dir*(sim.lastLoggedK-sim.sweepToK) > 1e-9 {
-				break
-			}
-			sim.emitMeasurementAt(sim.lastLoggedK, "sweep")
-		}
+		sim.emitDueSweepPoints()
 
 		if reached {
-			if math.Abs(sim.lastLoggedK-sim.sweepToK) > 1e-6 {
-				sim.emitMeasurementAt(sim.sweepToK, "sweep")
-				sim.lastLoggedK = sim.sweepToK
-			}
 			sim.phase = fieldPhaseIdle
 			sim.targetTempK = sim.temperatureK
+			sim.sweepGrid = nil
 		}
 	}
 

@@ -78,6 +78,24 @@ func FieldDatasetSummary() string {
 		n, len(fieldTable.curves), fieldTable.temps[0], fieldTable.temps[n-1])
 }
 
+// gridBetween returns the tabulated temperatures (the 100-point dataset grid)
+// that lie between from and to, both included, ordered from "from" to "to".
+func (t *fieldRhoTable) gridBetween(from, to float64) []float64 {
+	lo, hi := math.Min(from, to), math.Max(from, to)
+	out := make([]float64, 0, len(t.temps))
+	for _, T := range t.temps {
+		if T >= lo-1e-9 && T <= hi+1e-9 {
+			out = append(out, T)
+		}
+	}
+	if to < from { // descending sweep
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+	}
+	return out
+}
+
 // interp returns rho of one tabulated curve at tempK (linear interpolation).
 // Below the table rho is the first tabulated value (0, superconducting);
 // above it the last segment is extended linearly.
