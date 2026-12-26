@@ -165,7 +165,6 @@ func TestPbThermalStateLogic(t *testing.T) {
 	}
 }
 
-// Full sweep through the same entry points main.go uses.
 func pbRunSweep(t *testing.T, curve int, mode string) (*ThermalSimulator, []pbPoint, []pbFrame) {
 	t.Helper()
 	sim := NewThermalSimulator().(*ThermalSimulator)

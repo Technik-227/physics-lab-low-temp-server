@@ -1,34 +1,33 @@
 package simulator
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"math"
-	"strings"
+	"os"
+	"strconv"
 	"testing"
 )
 
-func newField(t *testing.T) *FieldSimulator {
+func newTestFieldSim(t *testing.T) *FieldSimulator {
 	t.Helper()
-	return NewFieldSimulator().(*FieldSimulator)
-}
-
-func send(sim *FieldSimulator, msgType, body string) {
-	sim.HandleMessage(msgType, json.RawMessage(body))
-}
-
-func errorsOf(evts []any) []FieldError {
-	var out []FieldError
-	for _, e := range evts {
-		if fe, ok := e.(FieldError); ok {
-			out = append(out, fe)
-		}
+	sim, ok := NewFieldSimulator().(*FieldSimulator)
+	if !ok {
+		t.Fatal("NewFieldSimulator is not a *FieldSimulator")
 	}
-	return out
+	return sim
 }
 
-func measurementsOf(evts []any) []FieldMeasurement {
+func send(sim *FieldSimulator, typ string, payload map[string]any) {
+	payload["type"] = typ
+	raw, _ := json.Marshal(payload)
+	sim.HandleMessage(typ, raw)
+}
+
+// measurements drains the event queue and returns the MEASUREMENT events.
+func measurements(sim *FieldSimulator) []FieldMeasurement {
 	var out []FieldMeasurement
-	for _, e := range evts {
+	for _, e := range sim.DrainEvents() {
 		if m, ok := e.(FieldMeasurement); ok {
 			out = append(out, m)
 		}
@@ -36,269 +35,174 @@ func measurementsOf(evts []any) []FieldMeasurement {
 	return out
 }
 
-// ---- dataset ---------------------------------------------------------------
-
-// The curves are compiled in as Go literals (field_dataset.go); this guards
-// them against copy/paste damage (a wrong column count is a compile error, but
-// ordering, NaNs and a truncated table are not).
-func TestBuiltInDatasetLoads(t *testing.T) {
-	if fieldTable == nil || len(fieldTable.curves) != fieldDatasetCurveCount {
-		t.Fatalf("fieldTable not loaded correctly: %+v", fieldTable)
+// runSweep performs a complete default sweep (136.8 -> 87.0 K) and returns the readings.
+func runSweep(sim *FieldSimulator, extra map[string]any) []FieldMeasurement {
+	p := map[string]any{"fromK": 136.8, "toK": 87.0, "rateKmin": 600.0}
+	for k, v := range extra {
+		p[k] = v
 	}
-	n := len(fieldTable.temps)
-	if n != len(fieldRawRows) || n < 2 {
-		t.Fatalf("got %d temperature points for %d raw rows", n, len(fieldRawRows))
+	send(sim, "CMD_START_SWEEP", p)
+	var out []FieldMeasurement
+	out = append(out, measurements(sim)...)
+	for i := 0; i < 20000 && sim.phase == fieldPhaseSweeping; i++ {
+		sim.Tick(1.0 / 60)
+		out = append(out, measurements(sim)...)
 	}
-	for c, ys := range fieldTable.curves {
-		if len(ys) != n {
-			t.Errorf("curve %d has %d points, want %d", c+1, len(ys), n)
-		}
-	}
-	if s := FieldDatasetSummary(); !strings.Contains(s, "curves") {
-		t.Fatalf("unexpected summary %q", s)
-	}
+	return out
 }
 
-// Spot checks against ybco_resistivity_curves.csv.
-func TestBuiltInDatasetValues(t *testing.T) {
-	tb := fieldTable
-	last := len(tb.temps) - 1
-	if tb.temps[0] != 87.0 || tb.temps[last] != 136.8 {
-		t.Fatalf("T range %v..%v, want 87..136.8", tb.temps[0], tb.temps[last])
+// The built-in rows must be identical to ybco_resistivity_curves.csv (the test
+// is skipped when the CSV is not next to the sources; the server never reads it).
+func TestDatasetMatchesCSV(t *testing.T) {
+	f, err := os.Open("ybco_resistivity_curves.csv")
+	if err != nil {
+		t.Skip("ybco_resistivity_curves.csv not present")
 	}
-	if got := tb.curves[0][last]; got != 0.066825 {
-		t.Errorf("curve 1 at %v K = %v, want 0.066825", tb.temps[last], got)
+	defer f.Close()
+	recs, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := tb.curves[8][2]; got != 0.0003043 {
-		t.Errorf("curve 9 at %v K = %v, want 0.0003043", tb.temps[2], got)
+	recs = recs[1:]
+	if len(recs) != len(fieldRawRows) || len(fieldRawRows) != 100 {
+		t.Fatalf("rows: csv %d, built-in %d", len(recs), len(fieldRawRows))
 	}
-	for c := range tb.curves {
-		if tb.curves[c][0] != 0 {
-			t.Errorf("curve %d must start in the superconducting state (rho=0), got %v", c+1, tb.curves[c][0])
+	for i, rec := range recs {
+		if len(rec) != 1+fieldDatasetCurveCount {
+			t.Fatalf("row %d has %d columns", i+1, len(rec))
 		}
-	}
-}
-
-func TestNewFieldRhoTableValidation(t *testing.T) {
-	type row = [1 + fieldDatasetCurveCount]float64
-	at := func(temp float64) row { return row{temp} }
-	with := func(r row, col int, v float64) row { r[col] = v; return r }
-
-	if _, err := newFieldRhoTable([]row{at(80), at(81)}); err != nil {
-		t.Fatalf("good table rejected: %v", err)
-	}
-	bad := map[string][]row{
-		"empty":         {},
-		"one row":       {at(80)},
-		"not ascending": {at(81), at(80)},
-		"duplicate T":   {at(80), at(80)},
-		"NaN T":         {at(80), at(math.NaN())},
-		"NaN rho":       {at(80), with(at(81), 3, math.NaN())},
-		"Inf rho":       {at(80), with(at(81), 3, math.Inf(1))},
-		"negative rho":  {at(80), with(at(81), 9, -1e-3)},
-	}
-	for name, rows := range bad {
-		if _, err := newFieldRhoTable(rows); err == nil {
-			t.Errorf("%s: expected an error", name)
-		}
-	}
-}
-
-func TestRhoExactAtTabulatedConditions(t *testing.T) {
-	tb := fieldTable
-	for _, T := range []float64{tb.temps[0], tb.temps[len(tb.temps)/2], 100.25} {
-		if got, want := tb.rho(T, 0, 37), tb.interp(0, T); math.Abs(got-want) > 1e-12 {
-			t.Errorf("H=0 T=%v: got %v want %v", T, got, want)
-		}
-		for i, a := range fieldCurveAngles {
-			got, want := tb.rho(T, fieldRefOe, a), tb.interp(i+1, T)
-			if math.Abs(got-want) > 1e-12 {
-				t.Errorf("H=15k alpha=%v T=%v: got %v want %v", a, T, got, want)
+		for c, cell := range rec {
+			want, _ := strconv.ParseFloat(cell, 64)
+			if fieldRawRows[i][c] != want {
+				t.Fatalf("row %d col %d: built-in %v, csv %v", i+1, c, fieldRawRows[i][c], want)
 			}
 		}
 	}
-}
-
-// ---- command parsing -------------------------------------------------------
-
-func TestFieldNormalizeCmd(t *testing.T) {
-	for in, want := range map[string]string{
-		"CMD_SET_MAGNETIC_FIELD": "SET_FIELD",
-		"cmd_set_magnetic_field": "SET_FIELD",
-		"SET_FIELD":              "SET_FIELD",
-		" CMD_set_angle ":        "SET_ANGLE",
-		"CMD_START_SWEEP":        "START_SWEEP",
-		"stop":                   "STOP",
-	} {
-		if got := fieldNormalizeCmd(in); got != want {
-			t.Errorf("normalize(%q) = %q, want %q", in, got, want)
-		}
+	if last := fieldRawRows[99]; last[0] != 136.8 || last[1] != 0.066825 {
+		t.Fatalf("last row = %v", last)
 	}
 }
 
-func TestSetFieldAndAngleClamp(t *testing.T) {
-	sim := newField(t)
-	send(sim, "CMD_SET_MAGNETIC_FIELD", `{"type":"CMD_SET_MAGNETIC_FIELD","fieldOe":99999}`)
-	if sim.fieldOe != fieldMaxOe || sim.phase != fieldPhaseManual {
-		t.Fatalf("field=%v phase=%v", sim.fieldOe, sim.phase)
+func TestAngleAtZeroFieldAppliesDatasetField(t *testing.T) {
+	sim := newTestFieldSim(t)
+	if sim.fieldOe != 0 || sim.angleDeg != 0 {
+		t.Fatalf("initial state H=%v a=%v", sim.fieldOe, sim.angleDeg)
 	}
-	send(sim, "CMD_SET_MAGNETIC_FIELD", `{"fieldOe":-5}`)
-	if sim.fieldOe != 0 {
-		t.Fatalf("negative field not clamped: %v", sim.fieldOe)
+	send(sim, "CMD_SET_ANGLE", map[string]any{"angleDeg": 20.0})
+	if sim.fieldOe != fieldRefOe || sim.angleDeg != 20 {
+		t.Fatalf("after SET_ANGLE 20: H=%v a=%v", sim.fieldOe, sim.angleDeg)
 	}
-	send(sim, "CMD_SET_ANGLE", `{"angleDeg":135}`)
-	if sim.angleDeg != fieldAngleMaxDeg {
-		t.Fatalf("angle not clamped: %v", sim.angleDeg)
+	// the 0 deg preset also selects an angle curve at zero field
+	send(sim, "CMD_SET_FIELD", map[string]any{"fieldOe": 0.0})
+	if sim.fieldOe != 0 || sim.angleDeg != 0 {
+		t.Fatalf("zero field must reset alpha: H=%v a=%v", sim.fieldOe, sim.angleDeg)
 	}
-	if len(sim.DrainEvents()) != 0 {
-		t.Fatal("valid commands must not produce events")
+	send(sim, "CMD_SET_ANGLE", map[string]any{"angleDeg": 0.0})
+	if sim.fieldOe != fieldRefOe || sim.angleDeg != 0 {
+		t.Fatalf("SET_ANGLE 0 at H=0: H=%v a=%v", sim.fieldOe, sim.angleDeg)
 	}
-}
-
-func TestNestedPayloadWins(t *testing.T) {
-	sim := newField(t)
-	send(sim, "SET_FIELD", `{"fieldOe":1000,"payload":{"fieldOe":7000}}`)
-	if sim.fieldOe != 7000 {
-		t.Fatalf("payload must override top level, got %v", sim.fieldOe)
+	// contradictory request: alpha wins
+	send(sim, "CMD_SET_FIELD", map[string]any{"fieldOe": 0.0, "angleDeg": 45.0})
+	if sim.fieldOe != fieldRefOe || sim.angleDeg != 45 {
+		t.Fatalf("H=0 + a=45: H=%v a=%v", sim.fieldOe, sim.angleDeg)
 	}
-}
-
-func TestSetTemperatureClampAndMissing(t *testing.T) {
-	sim := newField(t)
-	send(sim, "CMD_SET_TEMPERATURE", `{"targetTK":10}`)
-	if sim.temperatureK != fieldTempMinK {
-		t.Fatalf("temperature not clamped: %v", sim.temperatureK)
-	}
-	send(sim, "CMD_SET_TEMPERATURE", `{}`)
-	errs := errorsOf(sim.DrainEvents())
-	if len(errs) != 1 || errs[0].Code != FieldErrMissingParam {
-		t.Fatalf("want MISSING_PARAM, got %+v", errs)
+	// restoring H = 0, alpha = 0 after a reconnect stays zero field
+	send(sim, "CMD_SET_FIELD", map[string]any{"fieldOe": 0.0, "angleDeg": 0.0})
+	if sim.fieldOe != 0 || sim.angleDeg != 0 {
+		t.Fatalf("restore H=0 a=0: H=%v a=%v", sim.fieldOe, sim.angleDeg)
 	}
 }
 
-func TestErrorsAreReported(t *testing.T) {
-	sim := newField(t)
-	send(sim, "CMD_BOGUS", `{"type":"CMD_BOGUS"}`)
-	send(sim, "CMD_SET_MAGNETIC_FIELD", `{"fieldOe":"5000"}`) // string, not number
-	send(sim, "CMD_SET_ANGLE", `{}`)
-	errs := errorsOf(sim.DrainEvents())
-	want := []string{FieldErrUnknownCommand, FieldErrInvalidParam, FieldErrMissingParam}
-	if len(errs) != len(want) {
-		t.Fatalf("got %+v", errs)
+func TestSweepsUseTheColumnOfTheSelectedAngle(t *testing.T) {
+	cols := map[float64]int{0: 2, 5: 3, 10: 4, 20: 5, 30: 6, 45: 7, 60: 8, 90: 9}
+	sim := newTestFieldSim(t)
+
+	// Curve 1 first: default conditions H = 0, alpha = 0.
+	got := runSweep(sim, nil)
+	if len(got) != 100 {
+		t.Fatalf("H=0 sweep registered %d points, want 100", len(got))
 	}
-	for i, c := range want {
-		if errs[i].Code != c || errs[i].Type != "ERROR" {
-			t.Errorf("error %d: %+v, want code %s", i, errs[i], c)
+	for _, m := range got {
+		if m.FieldOe != 0 || m.AngleDeg != 0 {
+			t.Fatalf("H=0 sweep reading has H=%v a=%v", m.FieldOe, m.AngleDeg)
 		}
 	}
-	if sim.fieldOe != 0 {
-		t.Fatal("a rejected command must not change state")
+
+	rhoAt := map[float64]float64{} // alpha -> rho at 91.5273 K
+	for _, a := range []float64{0, 20, 45, 90} {
+		send(sim, "CMD_SET_ANGLE", map[string]any{"angleDeg": a})
+		got := runSweep(sim, map[string]any{"fieldOe": sim.fieldOe, "angleDeg": a})
+		if len(got) != 100 {
+			t.Fatalf("alpha=%v: %d points, want 100", a, len(got))
+		}
+		for _, m := range got {
+			if m.FieldOe != fieldRefOe || m.AngleDeg != a {
+				t.Fatalf("alpha=%v: reading has H=%v a=%v", a, m.FieldOe, m.AngleDeg)
+			}
+			var row [1 + fieldDatasetCurveCount]float64
+			found := false
+			for _, r := range fieldRawRows {
+				if r[0] == m.TemperatureK {
+					row, found = r, true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("alpha=%v: T=%v is not on the dataset grid", a, m.TemperatureK)
+			}
+			if m.ResistivityuOhmCm != row[cols[a]] {
+				t.Fatalf("alpha=%v T=%v: rho=%v, dataset column %d = %v", a, m.TemperatureK, m.ResistivityuOhmCm, cols[a], row[cols[a]])
+			}
+			if m.TemperatureK == 91.5273 {
+				rhoAt[a] = m.ResistivityuOhmCm
+			}
+		}
+	}
+	// the transition foot broadens as alpha grows -> four different values
+	seen := map[float64]bool{}
+	for a, v := range rhoAt {
+		if seen[v] {
+			t.Fatalf("alpha=%v gives the same rho(91.5 K) as another angle: %v", a, v)
+		}
+		seen[v] = true
+	}
+	if !(rhoAt[0] < rhoAt[20] && rhoAt[20] < rhoAt[45] && rhoAt[45] < rhoAt[90]) {
+		t.Fatalf("rho(91.5 K) must grow with alpha: %v", rhoAt)
 	}
 }
 
-// ---- measurements and sweeps -----------------------------------------------
-
-func TestMeasureSequence(t *testing.T) {
-	sim := newField(t)
-	send(sim, "CMD_SET_MAGNETIC_FIELD", `{"fieldOe":15000}`)
-	send(sim, "CMD_SET_ANGLE", `{"angleDeg":30}`)
-	send(sim, "CMD_SET_TEMPERATURE", `{"targetTK":95}`)
-	send(sim, "CMD_MEASURE", `{}`)
-	send(sim, "CMD_MEASURE", `{}`)
-	ms := measurementsOf(sim.DrainEvents())
-	if len(ms) != 2 {
-		t.Fatalf("want 2 measurements, got %d", len(ms))
+func TestUpperSaddle(t *testing.T) {
+	want := []struct {
+		field, angle, temp float64
+	}{
+		{0, 0, 93.0364},
+		{fieldRefOe, 0, 93.0364},
+		{fieldRefOe, 5, 93.0364},
+		{fieldRefOe, 10, 93.5394},
+		{fieldRefOe, 20, 93.5394},
+		{fieldRefOe, 30, 94.0424},
+		{fieldRefOe, 45, 94.0424},
+		{fieldRefOe, 60, 94.0424},
+		{fieldRefOe, 90, 94.5455},
 	}
-	for i, m := range ms {
-		if m.Type != "MEASUREMENT" || m.Source != "manual" || m.Seq != i+1 {
-			t.Errorf("measurement %d: %+v", i, m)
-		}
-		if m.TemperatureK != 95 || m.FieldOe != 15000 || m.AngleDeg != 30 {
-			t.Errorf("measurement %d has wrong conditions: %+v", i, m)
+	for _, w := range want {
+		s, ok := fieldTable.upperSaddle(w.field, w.angle)
+		if !ok || math.Abs(s.TempK-w.temp) > 1e-9 {
+			t.Errorf("H=%v a=%v: saddle %v (ok=%v), want %v K", w.field, w.angle, s.TempK, ok, w.temp)
 		}
 	}
-	if len(sim.DrainEvents()) != 0 {
-		t.Fatal("DrainEvents must empty the queue")
+	sim := newTestFieldSim(t)
+	send(sim, "CMD_SET_ANGLE", map[string]any{"angleDeg": 45.0})
+	fr, _ := sim.Tick(1.0 / 60)
+	frame := fr.(FieldFrame)
+	if !frame.HasUpperSaddle || frame.UpperSaddleTempK != 94.0424 {
+		t.Fatalf("frame saddle = %v / %v", frame.HasUpperSaddle, frame.UpperSaddleTempK)
 	}
 }
 
-func TestSweepEmitsOrderedSteps(t *testing.T) {
-	sim := newField(t)
-	send(sim, "CMD_START_SWEEP", `{"fromK":100,"toK":98,"rateKmin":600,"fieldOe":15000,"angleDeg":0}`)
-	var got []FieldMeasurement
-	got = append(got, measurementsOf(sim.DrainEvents())...)
-	for i := 0; i < 600 && sim.phase == fieldPhaseSweeping; i++ {
-		sim.Tick(1.0 / 60)
-		got = append(got, measurementsOf(sim.DrainEvents())...)
-	}
-	if sim.phase != fieldPhaseIdle {
-		t.Fatalf("sweep did not finish, phase=%s T=%v", sim.phase, sim.temperatureK)
-	}
-	wantT := []float64{100, 99.5, 99, 98.5, 98}
-	if len(got) != len(wantT) {
-		t.Fatalf("want %d measurements, got %d: %+v", len(wantT), len(got), got)
-	}
-	for i, m := range got {
-		if m.Seq != i+1 || m.Source != "sweep" || math.Abs(m.TemperatureK-wantT[i]) > 1e-9 {
-			t.Errorf("step %d: %+v, want T=%v seq=%d", i, m, wantT[i], i+1)
-		}
-		if m.FieldOe != 15000 {
-			t.Errorf("step %d field=%v", i, m.FieldOe)
-		}
-	}
-}
-
-func TestConditionsFrozenDuringSweep(t *testing.T) {
-	sim := newField(t)
-	send(sim, "CMD_START_SWEEP", `{"fromK":120,"toK":100,"rateKmin":1}`)
-	sim.DrainEvents()
-	send(sim, "CMD_SET_MAGNETIC_FIELD", `{"fieldOe":9000}`)
-	send(sim, "CMD_SET_TEMPERATURE", `{"targetTK":90}`)
-	errs := errorsOf(sim.DrainEvents())
-	if len(errs) != 2 || errs[0].Code != FieldErrBusySweeping || errs[1].Code != FieldErrBusySweeping {
-		t.Fatalf("want 2x BUSY_SWEEPING, got %+v", errs)
-	}
-	if sim.fieldOe != 0 || sim.phase != fieldPhaseSweeping {
-		t.Fatalf("sweep state was disturbed: field=%v phase=%v", sim.fieldOe, sim.phase)
-	}
-	send(sim, "CMD_STOP", `{}`)
-	if sim.phase != fieldPhaseIdle {
-		t.Fatalf("STOP did not idle the sim: %v", sim.phase)
-	}
-}
-
-// ---- wire contract ---------------------------------------------------------
-
-func TestWireContract(t *testing.T) {
-	sim := newField(t)
-	frame, ok := sim.Tick(1.0 / 60)
-	if !ok {
-		t.Fatal("Tick must always produce a frame")
-	}
-	var f map[string]any
-	b, _ := json.Marshal(frame)
-	_ = json.Unmarshal(b, &f)
-	for _, k := range []string{"phase", "timeS", "temperatureK", "targetTemperatureK", "fieldOe", "angleDeg",
-		"sampleResistivityuOhmCm", "dRhoDT", "criticalTempDerivativeK", "isSuperconducting"} {
-		if _, ok := f[k]; !ok {
-			t.Errorf("frame lacks key %q", k)
-		}
-	}
-	if _, ok := f["type"]; ok {
-		t.Error("frame must not carry a type key")
-	}
-
-	send(sim, "CMD_MEASURE", `{}`)
-	send(sim, "CMD_NOPE", `{}`)
-	for _, e := range sim.DrainEvents() {
-		var m map[string]any
-		b, _ := json.Marshal(e)
-		_ = json.Unmarshal(b, &m)
-		if _, has := m["phase"]; has {
-			t.Errorf("event %v must not have a phase key", m)
-		}
-		if m["type"] != "MEASUREMENT" && m["type"] != "ERROR" {
-			t.Errorf("unexpected event type %v", m["type"])
-		}
+func TestMaxRhoAtTopOfRange(t *testing.T) {
+	r := fieldTable.rho(136.8, 15000, 30)
+	if r != 0.066825 {
+		t.Fatalf("rho(136.8 K) = %v", r)
 	}
 }

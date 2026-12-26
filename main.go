@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/flate"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"physics-lab-server/simulator"
+	"physics-lab-server/transport"
+	"physics-lab-server/wire"
 
 	"github.com/gorilla/websocket"
 )
@@ -34,10 +37,23 @@ const (
 // Origin header (curl, native clients) and same-origin requests always pass.
 const envAllowedOrigins = "ALLOWED_ORIGINS"
 
+// Wire configuration (see docs/WIRE_PROTOCOL.md). WS_COMPRESSION=off disables
+// permessage-deflate negotiation altogether; the other knobs are read by
+// transport.ConfigFromEnv (WS_COMPRESS_MIN_BYTES, IDLE_FRAME_DIV,
+// BATCH_CHUNK_ROWS, JSON_SIG_DIGITS).
+var (
+	allowedOrigins = parseOrigins(os.Getenv(envAllowedOrigins))
+	txConfig       = transport.ConfigFromEnv(os.Getenv)
+)
+
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
-	CheckOrigin:     checkOrigin(parseOrigins(os.Getenv(envAllowedOrigins))),
+	CheckOrigin:     checkOrigin(allowedOrigins),
+	// physlab.v2 is opt-in: a client that does not offer it gets the legacy
+	// JSON text protocol, byte-for-byte compatible with older frontends.
+	Subprotocols:      []string{wire.Subprotocol},
+	EnableCompression: !strings.EqualFold(os.Getenv("WS_COMPRESSION"), "off"),
 }
 
 func parseOrigins(csv string) []string {
@@ -51,22 +67,20 @@ func parseOrigins(csv string) []string {
 	return out
 }
 
-func checkOrigin(allowed []string) func(*http.Request) bool {
+// originAllowed is the single origin policy shared by the WebSocket upgrade and
+// the HTTP (CORS) endpoints.
+func originAllowed(allowed []string) func(origin, host string) bool {
 	allowAll := len(allowed) == 0
 	for _, a := range allowed {
 		if a == "*" {
 			allowAll = true
 		}
 	}
-	return func(r *http.Request) bool {
-		if allowAll {
+	return func(origin, host string) bool {
+		if allowAll || origin == "" {
 			return true
 		}
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			return true
-		}
-		if u, err := url.Parse(origin); err == nil && strings.EqualFold(u.Host, r.Host) {
+		if u, err := url.Parse(origin); err == nil && strings.EqualFold(u.Host, host) {
 			return true // same origin
 		}
 		o := strings.ToLower(strings.TrimRight(origin, "/"))
@@ -74,6 +88,17 @@ func checkOrigin(allowed []string) func(*http.Request) bool {
 			if a == o {
 				return true
 			}
+		}
+		return false
+	}
+}
+
+func checkOrigin(allowed []string) func(*http.Request) bool {
+	ok := originAllowed(allowed)
+	return func(r *http.Request) bool {
+		origin := r.Header.Get("Origin")
+		if ok(origin, r.Host) {
+			return true
 		}
 		log.Printf("rejecting websocket from origin %q (allowed: %v)", origin, allowed)
 		return false
@@ -142,6 +167,22 @@ func newMux() *http.ServeMux {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+
+	// Static reference datasets (field / thermal / schubnikov curves): served
+	// once, compressed and cacheable, instead of inside WebSocket transactions.
+	mux.Handle(transport.CurvePath, transport.WithCORS(originAllowed(allowedOrigins), transport.CurveHandler()))
+
+	// Process-wide wire counters (messages, bytes, decimated idle frames, ...).
+	mux.HandleFunc("/statsz", func(w http.ResponseWriter, r *http.Request) {
+		t := &transport.Totals
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]int64{
+			"messages": t.Messages.Load(), "bytes": t.Bytes.Load(),
+			"idleFramesDropped": t.Dropped.Load(), "jsonFallbacks": t.Fallbacks.Load(),
+			"batches": t.Batches.Load(), "batchedRows": t.BatchedRows.Load(),
+			"binaryConns": t.BinaryConns.Load(), "jsonConns": t.JSONConns.Load(),
+		})
+	})
 	return mux
 }
 
@@ -167,6 +208,9 @@ func main() {
 	} else {
 		log.Printf("%s=%s", envAllowedOrigins, o)
 	}
+	log.Printf("wire: subprotocol %q (binary), legacy JSON otherwise; compression=%v min=%dB idleDiv=%d chunkRows=%d exactJSON=%v",
+		wire.Subprotocol, upgrader.EnableCompression, txConfig.CompressMinBytes, txConfig.IdleFrameDiv, txConfig.ChunkRows, txConfig.ExactJSON)
+	log.Printf("  http://localhost:%s%s{field|thermal|schubnikov}  (reference curves)", port, transport.CurvePath)
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -180,19 +224,29 @@ func main() {
 
 func wsHandler(newSim newSimFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
+		format, label := transport.FormatJSON, wire.FormatJSON
+		for _, p := range websocket.Subprotocols(r) {
+			if p == wire.Subprotocol {
+				format, label = transport.FormatBinary, wire.FormatBinary
+				break
+			}
+		}
+		conn, err := upgrader.Upgrade(w, r, http.Header{wire.HeaderFormat: {label}})
 		if err != nil {
 			// Upgrade has already written the HTTP error response.
 			log.Printf("upgrade error on %s from %s: %v", r.URL.Path, r.RemoteAddr, err)
 			return
 		}
-		log.Printf("ws open  %s from %s", r.URL.Path, r.RemoteAddr)
+		// Compression only ever applies to messages >= WS_COMPRESS_MIN_BYTES
+		// (see transport.Writer); BestSpeed keeps the CPU cost of those small.
+		_ = conn.SetCompressionLevel(flate.BestSpeed)
+		log.Printf("ws open  %s from %s format=%s", r.URL.Path, r.RemoteAddr, label)
 		defer log.Printf("ws close %s from %s", r.URL.Path, r.RemoteAddr)
-		handleConnection(conn, newSim())
+		handleConnection(conn, newSim(), transport.NewWriter(conn, format, txConfig))
 	}
 }
 
-func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
+func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator, out *transport.Writer) {
 	defer conn.Close()
 
 	conn.SetReadLimit(maxMessageSize)
@@ -224,7 +278,7 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 	}
 	flushReplies := func() error {
 		for _, r := range replies {
-			if err := writeJSON(conn, r); err != nil {
+			if err := out.Send(r); err != nil {
 				return err
 			}
 		}
@@ -241,10 +295,10 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 			if err := flushReplies(); err != nil {
 				return
 			}
-			if err := flushCommands(conn, sim); err != nil {
+			if err := flushCommands(out, sim); err != nil {
 				return
 			}
-			if err := flushEvents(conn, sim); err != nil {
+			if err := flushEvents(out, sim); err != nil {
 				return
 			}
 
@@ -266,17 +320,17 @@ func handleConnection(conn *websocket.Conn, sim simulator.LabSimulator) {
 				return
 			}
 			if dispatched > 0 {
-				if err := flushCommands(conn, sim); err != nil {
+				if err := flushCommands(out, sim); err != nil {
 					return
 				}
 			}
 			frame, send := sim.Tick(dt)
 			if send {
-				if err := writeJSON(conn, frame); err != nil {
+				if err := out.Send(frame); err != nil {
 					return
 				}
 			}
-			if err := flushEvents(conn, sim); err != nil {
+			if err := flushEvents(out, sim); err != nil {
 				return
 			}
 
@@ -314,33 +368,30 @@ func drainInbound(msgCh <-chan json.RawMessage, dispatch func(json.RawMessage)) 
 	return n
 }
 
-func flushCommands(conn *websocket.Conn, sim simulator.LabSimulator) error {
+func flushCommands(out *transport.Writer, sim simulator.LabSimulator) error {
 	f, ok := sim.(commandFlusher)
 	if !ok {
 		return nil
 	}
 	if frame, send := f.FlushCommands(); send {
-		return writeJSON(conn, frame)
+		return out.Send(frame)
 	}
 	return nil
 }
 
-func flushEvents(conn *websocket.Conn, sim simulator.LabSimulator) error {
+// flushEvents hands the whole drained queue to the Writer, which coalesces
+// runs of identical events into columnar batches for physlab.v2 clients and
+// sends them one by one (as before) to legacy JSON clients.
+func flushEvents(out *transport.Writer, sim simulator.LabSimulator) error {
 	drainer, ok := sim.(eventDrainer)
 	if !ok {
 		return nil
 	}
-	for _, evt := range drainer.DrainEvents() {
-		if err := writeJSON(conn, evt); err != nil {
-			return err
-		}
+	evts := drainer.DrainEvents()
+	if len(evts) == 0 {
+		return nil
 	}
-	return nil
-}
-
-func writeJSON(conn *websocket.Conn, v any) error {
-	_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
-	return conn.WriteJSON(v)
+	return out.SendEvents(evts)
 }
 
 // dispatchMessage routes one inbound frame to the simulator. The command name
