@@ -7,47 +7,6 @@ import (
 	"strings"
 )
 
-<<<<<<< HEAD
-=======
-// Lab No 4 - effect of a magnetic field on the superconducting transition of
-// YBa2Cu3O7-d. WebSocket route: /ws/field.
-//
-// Server -> client messages
-//
-//	telemetry frame (60 Hz)  FieldFrame        has a "phase" string
-//	measurement event        FieldMeasurement  has "type":"MEASUREMENT"
-//	error event              FieldError        has "type":"ERROR" (a command was rejected)
-//
-// Client -> server commands (a leading "CMD_" is optional, case-insensitive;
-// parameters are read from the top level or from a nested "payload" object)
-//
-//	CMD_SET_MAGNETIC_FIELD | CMD_SET_FIELD  {fieldOe, angleDeg?}
-//	CMD_SET_ANGLE                           {angleDeg, fieldOe?}
-//	CMD_SET_TEMPERATURE                     {targetTK}
-//	CMD_START_SWEEP                         {fromK, toK, rateKmin, fieldOe?, angleDeg?}
-//	                                        -> one MEASUREMENT per point of the 100-point
-//	                                           dataset grid (87.0 .. 136.8 K) inside the window,
-//	                                           emitted when the ramp passes that temperature.
-//	CMD_STOP
-//	CMD_MEASURE                             -> one MEASUREMENT event at the current T
-//	CMD_LOAD_CURVE                          {fieldOe?, angleDeg? | anglesDeg?, fromK?, toK?, stepK?}
-//	                                        -> a whole rho(T) curve per angle as MEASUREMENT
-//	                                           events (source "curve"), instantly. Without stepK
-//	                                           the 100-point dataset grid is used. The live
-//	                                           conditions of the simulator are NOT changed.
-//
-// Field / angle rule. The orientation alpha of the field only changes rho(T)
-// when a field is applied: at H = 0 every alpha is curve 1 of the dataset. So
-//
-//	- selecting an angle while H = 0 applies H = 15 kOe (the dataset field),
-//	- setting H = 0 resets alpha to 0 (no field, no orientation),
-//	- alpha > 0 never coexists with H = 0 (a request that asks for it gets
-//	  H = 15 kOe), so every sweep / measurement / curve at alpha > 0 reads the
-//	  (H = 15 kOe, alpha) column of fieldRawRows.
-//
-// The resulting H and alpha are echoed in the telemetry frame.
-
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 const (
 	fieldPhaseIdle     = "IDLE"
 	fieldPhaseManual   = "MANUAL"
@@ -66,30 +25,12 @@ const (
 	fieldTempMaxK     = 140.0
 	fieldDefaultTempK = 130.0
 
-<<<<<<< HEAD
 	fieldDefaultSweepFromK = 136.8
 	fieldDefaultSweepToK   = 87.0
 
 	fieldDefaultSweepRate = 150.0
 	fieldMinSweepRate     = 0.5
 	fieldMaxSweepRate     = 600.0
-=======
-	// The default sweep window is exactly the 100-point dataset grid
-	// (fieldRawRows: 87.0 .. 136.8 K), cooling from the top.
-	fieldDefaultSweepFromK = 136.8
-	fieldDefaultSweepToK   = 87.0
-
-	// Virtual-lab time is accelerated: 150 K/min registers the 100 points of the
-	// default window in about 20 s (~5 points/s), the maximum (600 K/min) in 5 s.
-	fieldDefaultSweepRate = 150.0 // K/min
-	fieldMinSweepRate     = 0.5
-	fieldMaxSweepRate     = 600.0 // K/min
-
-	// Step of the fallback grid, used only when a sweep window holds fewer than
-	// two points of the dataset grid. Normal sweeps and curve loads sample the
-	// dataset grid itself (see fieldRhoTable.gridBetween).
-	fieldSampleStepK = 0.5
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 
 	fieldSampleStepK       = 0.5
 	fieldScThresholdUOhmCm = 1e-4
@@ -113,13 +54,6 @@ type FieldFrame struct {
 	CriticalTempDerivativeK float64 `json:"criticalTempDerivativeK"`
 	IsSuperconducting       bool    `json:"isSuperconducting"`
 
-<<<<<<< HEAD
-=======
-	// Upper saddle point (shoulder at the top of the transition) of the rho(T)
-	// curve of the CURRENT (H, alpha), on the dataset grid. Information only:
-	// the UI finds the saddle of every recorded run with the same algorithm
-	// (findUpperSaddlePoint in curveAnalysis.js).
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 	HasUpperSaddle   bool    `json:"hasUpperSaddle"`
 	UpperSaddleTempK float64 `json:"upperSaddleTempK"`
 	UpperSaddleRho   float64 `json:"upperSaddleRho"`
@@ -134,11 +68,7 @@ type FieldMeasurement struct {
 	FieldOe           float64 `json:"fieldOe"`
 	AngleDeg          float64 `json:"angleDeg"`
 	ResistivityuOhmCm float64 `json:"resistivityuOhmCm"`
-<<<<<<< HEAD
 	DRhoDT            float64 `json:"dRhoDT"`
-=======
-	DRhoDT            float64 `json:"dRhoDT"` // uOhm*cm/K, same central difference as the frame
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 	IsSuperconducting bool    `json:"isSuperconducting"`
 }
 
@@ -184,11 +114,6 @@ type FieldSimulator struct {
 	saddle        fieldSaddle
 	hasSaddle     bool
 
-<<<<<<< HEAD
-=======
-	// sweepGrid lists the temperatures registered during the running sweep, in
-	// sweep order; sweepNext is the index of the next one to emit.
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 	sweepGrid []float64
 	sweepNext int
 
@@ -233,12 +158,6 @@ func parseFieldCommand(raw json.RawMessage) (fieldCommand, error) {
 	return cmd, firstErr
 }
 
-<<<<<<< HEAD
-=======
-// fieldEffectiveField is the field that actually belongs to a requested
-// (H, alpha): a tilted field (alpha > 0) needs a field. At H = 0 the dataset has
-// one curve only, so an angle without a field is answered with the dataset field.
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 func fieldEffectiveField(fieldOe, angleDeg float64) float64 {
 	if fieldOe <= 0 && angleDeg > 0 {
 		return fieldRefOe
@@ -246,11 +165,6 @@ func fieldEffectiveField(fieldOe, angleDeg float64) float64 {
 	return fieldOe
 }
 
-<<<<<<< HEAD
-=======
-// applyConditions stores the requested field / angle and enforces the rule
-// described at the top of the file.
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 func (sim *FieldSimulator) applyConditions(cmd fieldCommand) {
 	fieldGiven, angleGiven := cmd.FieldOe != nil, cmd.AngleDeg != nil
 	if fieldGiven {
@@ -261,15 +175,9 @@ func (sim *FieldSimulator) applyConditions(cmd fieldCommand) {
 	}
 	switch {
 	case fieldGiven && !angleGiven && sim.fieldOe == 0:
-<<<<<<< HEAD
 		sim.angleDeg = 0
 	case angleGiven && !fieldGiven && sim.fieldOe == 0:
 		sim.fieldOe = fieldRefOe
-=======
-		sim.angleDeg = 0 // zero field: no orientation
-	case angleGiven && !fieldGiven && sim.fieldOe == 0:
-		sim.fieldOe = fieldRefOe // an angle was selected: apply the dataset field
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 	}
 	sim.fieldOe = fieldEffectiveField(sim.fieldOe, sim.angleDeg)
 	sim.refreshTransition()
@@ -335,11 +243,7 @@ func (sim *FieldSimulator) HandleMessage(msgType string, raw json.RawMessage) {
 		}
 		sim.sweepNext = 0
 		sim.phase = fieldPhaseSweeping
-<<<<<<< HEAD
 		sim.emitDueSweepPoints()
-=======
-		sim.emitDueSweepPoints() // a grid point at the start temperature is taken at once
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 
 	case "STOP":
 		sim.phase = fieldPhaseIdle
@@ -387,12 +291,6 @@ func (sim *FieldSimulator) emitMeasurementFor(tempK, fieldOe, angleDeg float64, 
 	})
 }
 
-<<<<<<< HEAD
-=======
-// emitDueSweepPoints emits every grid point the ramp has reached or passed
-// since the last call, in sweep order. A fast ramp may pass several points
-// within one frame; all of them are emitted, none is skipped.
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 func (sim *FieldSimulator) emitDueSweepPoints() {
 	dir := 1.0
 	if sim.sweepToK < sim.sweepFromK {
@@ -435,12 +333,6 @@ func (sim *FieldSimulator) loadCurves(name string, cmd fieldCommand) {
 	if cmd.ToK != nil {
 		to = fieldClamp(*cmd.ToK, fieldTempMinK, fieldTempMaxK)
 	}
-<<<<<<< HEAD
-
-=======
-	// Default: the 100-point dataset grid. An explicit stepK asks for a
-	// uniform grid instead.
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 	var grid []float64
 	if cmd.StepK != nil {
 		grid = fieldTempGrid(from, to, fieldClamp(*cmd.StepK, fieldLoadMinStepK, fieldLoadMaxStepK))
@@ -448,11 +340,7 @@ func (sim *FieldSimulator) loadCurves(name string, cmd fieldCommand) {
 		grid = fieldTempGrid(from, to, fieldSampleStepK)
 	}
 	for _, a := range angles {
-<<<<<<< HEAD
 		h := fieldEffectiveField(field, a)
-=======
-		h := fieldEffectiveField(field, a) // an angle curve needs a field
->>>>>>> 3b57dff3da72e1d2978c9aea7e216d3a01c52fc1
 		for _, t := range grid {
 			sim.emitMeasurementFor(t, h, a, "curve")
 		}
